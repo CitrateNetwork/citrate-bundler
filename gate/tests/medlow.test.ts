@@ -100,6 +100,7 @@ function makeConfig(overrides: Partial<GateConfig> = {}): GateConfig {
     paymasterDepositAlertWei: 0n,
     operatorBalanceAlertWei: 0n,
     trustedProxies: [],
+    selfServeKeys: false,
     ...overrides,
   };
 }

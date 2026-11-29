@@ -123,6 +123,7 @@ beforeAll(async () => {
     paymasterDepositAlertWei: 0n,
     operatorBalanceAlertWei: 0n,
     trustedProxies: [],
+    selfServeKeys: false,
   };
   const handler = createGateHandler({
     config,
