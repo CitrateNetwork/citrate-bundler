@@ -11,7 +11,7 @@
     "dev": "tsx src/server.ts",
     "start": "node dist/server.js",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -p tsconfig.test.json",
     "check:floors": "node ../scripts/check-config-floors.mjs",
     "check:compose": "node ../scripts/check-compose.mjs",
     "check:pins": "node ../scripts/check-image-pins.mjs",
