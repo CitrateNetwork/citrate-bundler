@@ -1,0 +1,22 @@
+diff --git a/packages/validation-manager/src/BundlerCollectorTracer.ts b/packages/validation-manager/src/BundlerCollectorTracer.ts
+index 4da32c6..b69a936 100644
+--- a/packages/validation-manager/src/BundlerCollectorTracer.ts
++++ b/packages/validation-manager/src/BundlerCollectorTracer.ts
+@@ -263,13 +263,16 @@ export function bundlerCollectorTracer (): BundlerCollectorTracer {
+       // not using 'isPrecompiled' to only allow the ones defined by the ERC-4337 as stateless precompiles
+       // [OP-062]
+       const isAllowedPrecompiled: (address: any) => boolean = (address) => {
+         const addrHex = toHex(address)
+         const addressInt = parseInt(addrHex)
+         // this.debug.push(`isPrecompiled address=${addrHex} addressInt=${addressInt}`)
+-        return addressInt > 0 && addressInt < 10
++        // Citrate (ADR_PQ_ACCOUNTS_2026-12-07): 0x0123 is the stateless ML-DSA-65
++        // verify precompile that post-quantum smart accounts call from validateUserOp.
++        // It reads no state, so it is safe under OP-062 like 0x01..0x09.
++        return (addressInt > 0 && addressInt < 10) || addressInt === 0x0123
+       }
+       // [OP-041]
+       if (opcode.match(/^(EXT.*|CALL|CALLCODE|DELEGATECALL|STATICCALL)$/) != null) {
+         const idx = opcode.startsWith('EXT') ? 0 : 1
+         const addr = toAddress(log.stack.peek(idx).toString(16))
+         const addrHex = toHex(addr)

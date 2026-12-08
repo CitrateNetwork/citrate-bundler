@@ -46,6 +46,18 @@ RUN git init bundler \
  && git submodule update --init --recursive --depth 1
 
 WORKDIR /build/bundler
+# Citrate ERC-7562 allowlist (ADR_PQ_ACCOUNTS_2026-12-07, W5): the upstream tracer
+# lets validation call only 0x01..0x09 without code (OP-041 / OP-062). PQ smart
+# accounts call the stateless ML-DSA-65 verify precompile 0x0123 from
+# validateUserOp, so the patch adds exactly that address. `git apply --check`
+# first: a patch that no longer applies to BUNDLER_REF fails the build instead of
+# shipping a bundler that refuses every PQ UserOp once BUNDLER_UNSAFE=false.
+# Pinned by gate/tests/precompile-allowlist.test.ts.
+COPY patches/erc7562-citrate-precompiles.patch /tmp/erc7562-citrate-precompiles.patch
+RUN git apply --check /tmp/erc7562-citrate-precompiles.patch \
+ && git apply /tmp/erc7562-citrate-precompiles.patch \
+ && grep -q "addressInt === 0x0123" packages/validation-manager/src/BundlerCollectorTracer.ts \
+ && rm /tmp/erc7562-citrate-precompiles.patch
 # Upstream uses bash in its prepack/postpack scripts; alpine ships sh-only.
 RUN apk add --no-cache bash
 # Yarn is the upstream's package manager.

@@ -31,7 +31,10 @@ function patchedPredicate(): (addr: number) => boolean {
   const start = result.indexOf('const isAllowedPrecompiled');
   expect(start, 'patch defines isAllowedPrecompiled').toBeGreaterThanOrEqual(0);
   const end = result.indexOf('\n      }', start);
-  const src = result.slice(start, end + '\n      }'.length);
+  // Drop the TypeScript type annotation so the function evaluates as plain JS.
+  const src = result
+    .slice(start, end + '\n      }'.length)
+    .replace(/:\s*\(address: any\) => boolean/, '');
   // The tracer's helpers: toHex(address) gives a 0x-prefixed hex string.
   const toHex = (a: number) => '0x' + a.toString(16).padStart(40, '0');
   // eslint-disable-next-line @typescript-eslint/no-implied-eval
