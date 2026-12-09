@@ -44,8 +44,9 @@
     }
 
     # Per-IP (60/min anonymous) + per-API-key (600/min) rate limits,
-    # bk_ key auth, and the paymaster pre-check live in the gate
-    # (Redis-backed) — see gate/src/server.ts.
+    # bk_ key auth, keyless access for sponsored block-0 PQAccount ops
+    # (GATE_ANON_SPONSORED, gate/src/anon-sponsored.ts), and the paymaster
+    # pre-check live in the gate (Redis-backed) — see gate/src/server.ts.
     reverse_proxy gate:3001 {
         header_up X-Forwarded-Proto {scheme}
         header_up X-Forwarded-Host {host}

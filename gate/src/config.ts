@@ -7,6 +7,9 @@
  * dev the gaps degrade to warnings with safe defaults.
  */
 
+import { getAddress, isAddress, type Address } from 'viem';
+
+import type { AnonSponsoredConfig } from './anon-sponsored.js';
 import type { PaymasterKind } from './precheck.js';
 
 export interface GateConfig {
@@ -65,6 +68,11 @@ export interface GateConfig {
    * bundler runs `--unsafe`; `loadConfig` refuses that combination.
    */
   selfServeKeys: boolean;
+  /**
+   * Owner decision 2026-12-09T20:09Z: anonymous (no API key) admission for SPONSORED UserOps of
+   * block-0-factory PQAccounts (anon-sponsored.ts). Undefined = off: every caller needs a key.
+   */
+  anonSponsored?: AnonSponsoredConfig;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
@@ -133,6 +141,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     );
   }
 
+  const anonSponsored = loadAnonSponsored(env, {
+    paymaster,
+    paymasterKind,
+    entryPoint,
+  });
+
   if (isProd && problems.length > 0) {
     throw new Error(
       'Refusing to start the bundler gate in production with unsafe config:\n  - ' +
@@ -158,6 +172,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
       : {}),
     requireApiKey,
     selfServeKeys,
+    ...(anonSponsored ? { anonSponsored } : {}),
     ipLimitPerMinute: intEnv(env.GATE_IP_LIMIT_PER_MINUTE, 60),
     keyLimitPerMinute: intEnv(env.GATE_KEY_LIMIT_PER_MINUTE, 600),
     precheckFailOpen: (env.GATE_PRECHECK_FAIL_OPEN ?? 'false') === 'true',
@@ -181,6 +196,53 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
       env.GATE_TRUSTED_PROXIES,
       ['127.0.0.0/8', '::1/128', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'],
     ),
+  };
+}
+
+/**
+ * GATE_ANON_SPONSORED (owner decision 2026-12-09T20:09Z). Off unless exactly "true"; any other
+ * value but "false" refuses the boot. When on, every value the anonymous rule depends on must be
+ * pinned, in EVERY environment (a dev-mode warning would leave a half-configured open door):
+ * the tok1b-verifying paymaster kind, the paymaster, the entry point, the block-0 factory and its
+ * implementation (book:contracts.PQAccountFactory / PQAccount).
+ */
+function loadAnonSponsored(
+  env: NodeJS.ProcessEnv,
+  ctx: { paymaster: string | undefined; paymasterKind: PaymasterKind; entryPoint: string | undefined },
+): AnonSponsoredConfig | undefined {
+  const raw = (env.GATE_ANON_SPONSORED ?? 'false').trim();
+  if (raw !== 'true' && raw !== 'false') {
+    throw new Error(`Refusing to start the bundler gate: GATE_ANON_SPONSORED must be true or false (got "${raw}")`);
+  }
+  if (raw === 'false') return undefined;
+  const errors: string[] = [];
+  const pinned = (k: string, v: string | undefined): Address => {
+    const t = (v ?? '').trim();
+    if (!t || !isAddress(t, { strict: false }) || /^0x0{40}$/i.test(t)) {
+      errors.push(`${k} must be a non-zero 20-byte address`);
+      return '0x0000000000000000000000000000000000000000';
+    }
+    return getAddress(t);
+  };
+  if (ctx.paymasterKind !== 'tok1b-verifying') {
+    errors.push('CITRATE_AA_PAYMASTER_KIND must be tok1b-verifying (sponsorship is the ML-DSA-65 verifying paymaster)');
+  }
+  pinned('CITRATE_AA_PAYMASTER', ctx.paymaster);
+  pinned('BUNDLER_ENTRYPOINT', ctx.entryPoint);
+  const factory = pinned('GATE_PQ_ACCOUNT_FACTORY', env.GATE_PQ_ACCOUNT_FACTORY);
+  const implementation = pinned('GATE_PQ_ACCOUNT_IMPLEMENTATION', env.GATE_PQ_ACCOUNT_IMPLEMENTATION);
+  if (errors.length > 0) {
+    throw new Error(
+      'Refusing to start the bundler gate: GATE_ANON_SPONSORED=true needs every pin:\n  - ' + errors.join('\n  - '),
+    );
+  }
+  return {
+    factory,
+    implementation,
+    accountLimitPerHour: intEnv(env.GATE_ANON_ACCOUNT_LIMIT_PER_HOUR, 30),
+    ipLimitPerMinute: intEnv(env.GATE_ANON_IP_LIMIT_PER_MINUTE, 20),
+    backoffBaseSec: intEnv(env.GATE_ANON_BACKOFF_BASE_SEC, 60),
+    backoffMaxSec: intEnv(env.GATE_ANON_BACKOFF_MAX_SEC, 3600),
   };
 }
 
