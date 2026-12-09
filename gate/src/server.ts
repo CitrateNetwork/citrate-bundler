@@ -306,6 +306,7 @@ export function createGateHandler(deps: GateDeps) {
         {
           chainRpcUrl: config.chainRpcUrl,
           paymaster: config.paymaster,
+          kind: config.paymasterKind ?? 'citrate',
           ...(config.entryPoint ? { entryPoint: config.entryPoint } : {}),
           failOpen: config.precheckFailOpen,
         },

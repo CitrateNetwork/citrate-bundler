@@ -7,6 +7,8 @@
  * dev the gaps degrade to warnings with safe defaults.
  */
 
+import type { PaymasterKind } from './precheck.js';
+
 export interface GateConfig {
   /** Port the gate listens on inside the compose network. */
   port: number;
@@ -18,6 +20,8 @@ export interface GateConfig {
   redisUrl: string;
   /** CitratePaymaster address (pre-check + deposit gauge). */
   paymaster?: string;
+  /** CITRATE_AA_PAYMASTER_KIND: which contract `paymaster` is (absent = citrate). */
+  paymasterKind?: PaymasterKind;
   /** EntryPoint v0.7 (deposit lookups). */
   entryPoint?: string;
   /** Bundler operator EOA (balance gauge + low-balance alert). */
@@ -72,6 +76,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
       'CITRATE_AA_PAYMASTER is unset (paymaster pre-check disabled — sponsored ops will hit the chain blind)',
     );
   }
+  // TOK1B soak (owner R7 8b): the block-0 Tok1bVerifyingPaymaster has no registry. A typo
+  // must not silently fall back to the CitratePaymaster checks, so an unknown kind refuses
+  // the boot in every environment.
+  const kindRaw = (env.CITRATE_AA_PAYMASTER_KIND ?? 'citrate').trim();
+  if (kindRaw !== 'citrate' && kindRaw !== 'tok1b-verifying') {
+    throw new Error(
+      `Refusing to start the bundler gate: CITRATE_AA_PAYMASTER_KIND must be citrate or tok1b-verifying (got "${kindRaw}")`,
+    );
+  }
+  const paymasterKind: PaymasterKind = kindRaw;
   const entryPoint = env.BUNDLER_ENTRYPOINT?.trim();
   if (!entryPoint) {
     problems.push('BUNDLER_ENTRYPOINT is unset (deposit gauge disabled)');
@@ -131,6 +145,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     chainRpcUrl: env.BUNDLER_NETWORK_RPC ?? 'https://rpc.citrate.ai',
     redisUrl: redisUrl || 'redis://localhost:6379',
     ...(paymaster ? { paymaster } : {}),
+    paymasterKind,
     ...(entryPoint ? { entryPoint } : {}),
     ...(env.BUNDLER_OPERATOR_ADDRESS
       ? { operatorAddress: env.BUNDLER_OPERATOR_ADDRESS.trim() }
