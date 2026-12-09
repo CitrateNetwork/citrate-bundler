@@ -32,7 +32,7 @@ const STRIKE_TTL_SEC = 24 * 3600;
 
 export async function hitAnonRate(
   redis: AnonLimitsRedis,
-  bucket: 'ip' | 'account',
+  bucket: 'ip' | 'account' | 'est_ip',
   id: string,
   rule: AnonRateRule,
   nowMs: number = Date.now(),
@@ -59,4 +59,52 @@ export async function hitAnonRate(
   } catch {
     return { ok: false, retryAfterSec: 60, reason: 'limiter_unavailable' };
   }
+}
+
+/**
+ * A plain fixed window with NO strike and NO lockout (REVIEWER-C3 C3-1): what a caller can spend
+ * here can never escalate into a lockout of anyone, so it is safe to key by data an attacker
+ * knows (a member's sender address), scoped to the caller's IP bucket.
+ */
+export async function hitWindow(
+  redis: AnonLimitsRedis,
+  bucket: 'est_sender',
+  id: string,
+  limit: number,
+  windowSec: number,
+  nowMs: number = Date.now(),
+): Promise<AnonLimitResult> {
+  try {
+    const window = Math.floor(nowMs / (windowSec * 1000));
+    const key = `${PREFIX}win:${bucket}:${id}:${window}`;
+    const used = await redis.incr(key);
+    if (used === 1) await redis.expire(key, windowSec * 2);
+    if (used <= limit) return { ok: true };
+    return { ok: false, retryAfterSec: windowSec - Math.floor((nowMs / 1000) % windowSec), reason: 'rate_limited' };
+  } catch {
+    return { ok: false, retryAfterSec: 60, reason: 'limiter_unavailable' };
+  }
+}
+
+/**
+ * The anonymous per-IP bucket id: an IPv4 address as is, an IPv6 address by its /64 (one
+ * subscriber usually holds a whole /64, so per-address buckets would be free to multiply).
+ * IPv4-mapped IPv6 counts as the IPv4 address. Anything unparsable is used verbatim.
+ */
+export function ipBucket(ip: string): string {
+  const t = ip.trim().toLowerCase();
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(t);
+  if (mapped) return mapped[1] as string;
+  if (!t.includes(':')) return t;
+  const noZone = t.split('%')[0] as string;
+  const halves = noZone.split('::');
+  if (halves.length > 2) return t;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (tail.length && /\./.test(tail[tail.length - 1] as string)) return t; // embedded IPv4 tail: leave verbatim
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? head.length !== 8 : missing < 1) return t;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...tail];
+  if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return t;
+  return `${groups.slice(0, 4).map((g) => g.padStart(4, '0')).join(':')}::/64`;
 }

@@ -241,6 +241,8 @@ function loadAnonSponsored(
     implementation,
     accountLimitPerHour: intEnv(env.GATE_ANON_ACCOUNT_LIMIT_PER_HOUR, 30),
     ipLimitPerMinute: intEnv(env.GATE_ANON_IP_LIMIT_PER_MINUTE, 20),
+    estimateIpLimitPerMinute: intEnv(env.GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE, 20),
+    estimateSenderLimitPerMinute: intEnv(env.GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE, 10),
     backoffBaseSec: intEnv(env.GATE_ANON_BACKOFF_BASE_SEC, 60),
     backoffMaxSec: intEnv(env.GATE_ANON_BACKOFF_MAX_SEC, 3600),
   };

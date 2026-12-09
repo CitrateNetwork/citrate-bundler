@@ -287,8 +287,9 @@ With `GATE_ANON_SPONSORED=true` the gate admits callers WITHOUT a `bk_` key for:
 - `eth_estimateUserOperationGas` for the same op with the ERC-7677 stub (zero
   signature) when the stub's key is the on-chain `sponsorPkHash` and the
   paymaster is not paused;
-- `eth_getUserOperationReceipt`, `eth_getUserOperationByHash`,
-  `eth_supportedEntryPoints`, `eth_chainId` (read-only, the general per-IP limit).
+- `eth_supportedEntryPoints`, `eth_chainId` (read-only, the general per-IP limit);
+- `eth_getUserOperationReceipt`, `eth_getUserOperationByHash` only for the hashes
+  of ops admitted through this keyless path (kept 7 days); any other hash needs a key.
 
 Every other method, and any op that fails a check, needs a key; a presented key
 that is invalid is refused and never falls back to keyless. Factory origin:
@@ -300,12 +301,20 @@ the gate re-derives the CREATE2 address and requires the clone code of
 factory's on-chain `implementation()` is the pinned one. Every chain error
 refuses (no fail-open setting applies here).
 
-Limits: `GATE_ANON_IP_LIMIT_PER_MINUTE` (20) before any chain read, then
-`GATE_ANON_ACCOUNT_LIMIT_PER_HOUR` (30) per sender, counted only for ops that
-passed every check; the first request over a window locks out 60 s, doubling per
-excursion to 1 h. Metrics: `bundler_gate_anon_admitted_total{method,kind}`,
+Limits (per IP = per IPv4 address or per IPv6 /64):
+- sends: `GATE_ANON_IP_LIMIT_PER_MINUTE` (20) before any chain read, then
+  `GATE_ANON_ACCOUNT_LIMIT_PER_HOUR` (30) per sender, charged once per distinct
+  sponsor approval (`sponsorDigest`): a resend of an approved op with other account
+  signature bytes is not charged (at most 3 such resends), an exact duplicate is
+  dropped before the bundler; the first request over a window locks out 60 s,
+  doubling per excursion to 1 h;
+- estimates: `GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE` (20) and
+  `GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE` (10) per (IP, sender) without
+  lockout; they never count against a member's send limit.
+The creation-proof memo is written only for an admitted send, at most 16 KiB, kept
+30 days (refreshed on use). Metrics: `bundler_gate_anon_admitted_total{method,kind}`,
 `bundler_gate_anon_refused_total{reason}`,
-`bundler_gate_rate_limited_total{bucket="anon_ip"|"anon_account"}`; logs
+`bundler_gate_rate_limited_total{bucket="anon_ip"|"anon_account"|"anon_estimate_ip"|"anon_estimate_sender"}`; logs
 `anonymous admitted` / `anonymous refused` with ip, sender and reason.
 
 `--unsafe` (BUN-B-001) stays acceptable: every validation entity of an admitted
