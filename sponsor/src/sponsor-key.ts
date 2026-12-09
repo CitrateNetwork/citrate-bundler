@@ -12,7 +12,7 @@
  * - Nothing in this module logs. Errors name the path and the rule, never a byte of the file.
  */
 import { createPrivateKey, createPublicKey, sign as nodeSign, verify as nodeVerify, type KeyObject } from 'node:crypto';
-import { closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from 'node:fs';
 import { keccak256, toHex, type Hex } from 'viem';
 
 import { MLDSA65_PK_BYTES, MLDSA65_SIG_BYTES, SPONSOR_CONTEXT } from './paymaster.js';
@@ -115,22 +115,28 @@ function hexVal(c: number): number {
 }
 
 /**
- * Load the sponsor key from `path`: a regular file (not a symlink), readable by its owner only,
- * holding the seed as hex. The file buffer and the seed are zero-filled after use.
+ * Load the sponsor key from `path`: a regular file (never a symlink: opened with O_NOFOLLOW, so
+ * no check-then-open race), owned by the service uid (`opts.uid`, default this process's uid),
+ * readable by its owner only, holding the seed as hex. Every check runs on the opened fd. The
+ * file buffer and the seed are zero-filled after use.
  */
-export function loadSponsorKey(path: string): SponsorKey {
-  let st;
+export function loadSponsorKey(path: string, opts: { uid?: number } = {}): SponsorKey {
+  const uid = opts.uid ?? process.getuid?.();
+  let fd: number;
   try {
-    st = lstatSync(path);
-  } catch {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new SponsorKeyError(`${path}: must be a regular file (not a symlink)`);
+    }
     throw new SponsorKeyError(`${path}: cannot be read`);
   }
-  if (!st.isFile()) throw new SponsorKeyError(`${path}: must be a regular file (not a symlink)`);
-  const fd = openSync(path, 'r');
   const buf = new Uint8Array(67);
   try {
-    const mode = fstatSync(fd).mode;
-    if ((mode & 0o077) !== 0) throw new SponsorKeyError(`${path}: must be owner-only (0400 or 0600)`);
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new SponsorKeyError(`${path}: must be a regular file (not a symlink)`);
+    if (uid !== undefined && st.uid !== uid) throw new SponsorKeyError(`${path}: must be owned by the service user`);
+    if ((st.mode & 0o077) !== 0) throw new SponsorKeyError(`${path}: must be owner-only (0400 or 0600)`);
     const n = readSync(fd, buf, 0, buf.length, 0);
     if (n > 66) throw new SponsorKeyError('the sponsor seed file must hold exactly 64 hex characters');
     return sponsorKeyFromSeed(parseSeedText(buf.subarray(0, n)));
