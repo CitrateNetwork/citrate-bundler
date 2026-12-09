@@ -20,10 +20,24 @@
 const SEL_IS_REGISTERED = '0xc3c5a547';
 const SEL_BALANCE_OF = '0x70a08231';
 
+/**
+ * Which paymaster contract CITRATE_AA_PAYMASTER is:
+ * - `citrate`: the r1007 CitratePaymaster (registry + category byte);
+ * - `tok1b-verifying`: the TOK1B block-0 Tok1bVerifyingPaymaster (owner R7 8b). It has no
+ *   registry; sponsorship is an ML-DSA-65 signature from the sponsor service (sponsor/), so the
+ *   gate only refuses what is certain to fail: a wrong paymasterData length or no deposit.
+ */
+export type PaymasterKind = 'citrate' | 'tok1b-verifying';
+
+/** Tok1bVerifyingPaymaster paymasterData (after the 52-byte head): window 12 + pk 1952 + sig 3309. */
+export const TOK1B_PAYMASTER_DATA_BYTES = 12 + 1952 + 3309;
+
 export interface PrecheckArgs {
   chainRpcUrl: string;
   paymaster: string;
   entryPoint?: string;
+  /** Default `citrate` (r1007 behaviour unchanged). */
+  kind?: PaymasterKind;
   /**
    * BUN-B-006: whether a chain-RPC error should skip the pre-check (fail OPEN)
    * or reject the op (fail CLOSED). The pre-check is a COST control — with a
@@ -148,6 +162,28 @@ export async function precheckUserOp(
     if (cfg.failOpen) {
       return { ok: true, reason: `${reason} — failing open per config` };
     }
+    return { ok: false, reason };
+  }
+}
+
+async function precheckTok1b(cfg: PrecheckArgs, op: RpcUserOpLike): Promise<PrecheckResult> {
+  const d = op.paymasterData ?? '';
+  if (!/^0x[0-9a-fA-F]*$/.test(d) || d.length !== 2 + 2 * TOK1B_PAYMASTER_DATA_BYTES) {
+    return {
+      ok: false,
+      reason: `paymasterData must be ${TOK1B_PAYMASTER_DATA_BYTES} bytes (validity window, ML-DSA-65 sponsor key and signature)`,
+    };
+  }
+  if (!cfg.entryPoint) return { ok: true };
+  try {
+    const deposit = await ethCall(cfg.chainRpcUrl, cfg.entryPoint, SEL_BALANCE_OF + pad32(cfg.paymaster));
+    if (BigInt(deposit === '0x' ? '0x0' : deposit) === 0n) {
+      return { ok: false, reason: 'paymaster has no EntryPoint deposit (AA31 would follow)' };
+    }
+    return { ok: true };
+  } catch (err) {
+    const reason = `precheck unavailable (chain unreachable: ${(err as Error).message})`;
+    if (cfg.failOpen) return { ok: true, reason: `${reason} — failing open per config` };
     return { ok: false, reason };
   }
 }
