@@ -169,6 +169,14 @@ export function createSponsor(deps: SponsorDeps) {
       log('error', 'sponsor.chain_unavailable', {});
       throw new SponsorError(ERR_REFUSED, 'chain_unavailable');
     }
+    if (config.maxChainClockDriftSec !== null) {
+      const host = BigInt(Math.floor(now() / 1000));
+      const drift = t > host ? t - host : host - t;
+      if (drift > BigInt(config.maxChainClockDriftSec)) {
+        log('error', 'sponsor.chain_clock_drift', { driftSec: drift.toString() });
+        throw new SponsorError(ERR_REFUSED, 'chain_clock_drift');
+      }
+    }
     const after = t > 60n ? t - 60n : 0n;
     return validityWindow(t + BigInt(config.validitySec), after);
   }

@@ -48,6 +48,8 @@ export interface SponsorConfig {
   pmVerificationGas: bigint;
   pmPostOpGas: bigint;
   validitySec: number;
+  /** Optional: refuse to sign when the chain clock is further than this from the host clock. */
+  maxChainClockDriftSec: number | null;
   redisUrl: string;
   trustedProxies: string[];
   accountLimitPerHour: number;
@@ -139,6 +141,9 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
     pmVerificationGas: BigInt(int('SPONSOR_PM_VERIFICATION_GAS', 150_000, 50_000, 2_000_000)),
     pmPostOpGas: BigInt(int('SPONSOR_PM_POSTOP_GAS', 0, 0, 1_000_000)),
     validitySec: int('SPONSOR_VALIDITY_SEC', 600, 60, 3600),
+    maxChainClockDriftSec: (env.SPONSOR_MAX_CHAIN_CLOCK_DRIFT_SEC ?? '').trim()
+      ? int('SPONSOR_MAX_CHAIN_CLOCK_DRIFT_SEC', 0, 1, 30 * 86_400)
+      : null,
     redisUrl: str('SPONSOR_REDIS_URL'),
     trustedProxies: (env.SPONSOR_TRUSTED_PROXIES ?? '')
       .split(',')

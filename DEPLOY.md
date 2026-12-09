@@ -252,6 +252,12 @@ docker compose --profile sponsor up -d --build sponsor caddy
 curl -s https://bundler.citrate.ai/paymaster/healthz   # "status":"ok","keyMatches":true
 ```
 
+Optional `SPONSOR_MAX_CHAIN_CLOCK_DRIFT_SEC` (seconds, unset = off): the sponsor signs windows
+on chain time (the paymaster checks `block.timestamp`); with the limit set it refuses to sign
+(`chain_clock_drift`) and `/healthz` degrades when the latest block is further than that from the
+host clock (a stalled or wrong chain, or a wrong host clock). Suggested for 40204: `300`. Leave it
+unset on devnets whose block time runs on a slot grid.
+
 ### FL coordinator sponsorship rules (owner round 8 item 4, CUTOVER G-16)
 
 The FL coordinator's chain writes leave as UserOps from two block-0 PQAccounts
@@ -271,7 +277,9 @@ The FL coordinator's chain writes leave as UserOps from two block-0 PQAccounts
 - Only `fl-post-payout` carries value (the offer's coordinator bond, paid from the coordinator
   account's own balance; the paymaster pays gas only). `claimBond` / `withdraw` carry none.
 - `maxValueWei` bounds the **total** value of that rule's calls in one op: a batched op cannot
-  move more than one cap (`tests/fl-rules.test.ts`). It is refused without `senders`; every other
+  move more than one cap (`tests/fl-rules.test.ts`). It is a **per-op** bound, not a rate: how
+  much value can move over time is bounded by the account's own balance (unfunded at genesis),
+  the per-account rate limit and the daily sponsorship budget, not by this cap. It is refused without `senders`; every other
   contract call still carries 0.
 - Funding (aligned with citrate-pqc#31): both FL accounts are **unfunded at genesis**. Any bond the
   coordinator posts during the soak comes from Treasury by a governance vote; until then

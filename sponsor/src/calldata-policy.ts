@@ -17,8 +17,10 @@
  * rule may carry value, AT MOST maxValueWei IN TOTAL per op (a batch cannot multiply the cap),
  * paid from the account's own balance (the paymaster pays gas only). G-16: role:FLCoordinator's
  * WorkMarket.postPayout carries the offer's coordinator bond.
- *   { "name": "fl-payout", "target": "0x<WorkMarket>", "selectors": [postPayout, claimBond, withdraw],
+ *   { "name": "fl-post-payout", "target": "0x<WorkMarket>", "selectors": [postPayout],
  *     "senders": ["0x<role:FLCoordinator>"], "maxValueWei": "<bond cap>" }
+ *   { "name": "fl-coordinator-claims", "target": "0x<WorkMarket>", "selectors": [claimBond, withdraw],
+ *     "senders": ["0x<role:FLCoordinator>"] }   // no value (DEPLOY.md, FL coordinator rules)
  *
  * - A native transfer must move value (> 0), carry no data, and go to a deployed block-0-factory
  *   PQAccount (a clone of the pinned implementation): under the bootstrap-only EOA rule (E-6)
