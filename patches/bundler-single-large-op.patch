@@ -1,0 +1,108 @@
+diff --git a/packages/bundler/src/modules/BundleManager.ts b/packages/bundler/src/modules/BundleManager.ts
+index 6c5818e..0166698 100644
+--- a/packages/bundler/src/modules/BundleManager.ts
++++ b/packages/bundler/src/modules/BundleManager.ts
+@@ -1,6 +1,6 @@
+ import { MempoolEntry, MempoolManager } from './MempoolManager'
+ import { ValidateUserOpResult, ValidationManager } from '@account-abstraction/validation-manager'
+-import { BigNumber, BigNumberish } from 'ethers'
++import { BigNumber, BigNumberish, BytesLike, utils as citrateUtils } from 'ethers'
+ import { JsonRpcProvider, JsonRpcSigner } from '@ethersproject/providers'
+ import Debug from 'debug'
+ import { ReputationManager, ReputationStatus } from './ReputationManager'
+@@ -110,6 +110,7 @@ export class BundleManager {
+       // TODO: parse ret, and revert if needed.
+       debug('ret=', ret)
+       debug('sent handleOps with', userOps.length, 'ops. removing from mempool')
++      for (const op of userOps) citrateSendFailures.delete(citrateOpKey(op))
+       // hashes are needed for debug rpc only.
+       const hashes = await this.getUserOpHashes(userOps)
+       return {
+@@ -131,6 +132,14 @@ export class BundleManager {
+       } catch (e1) {
+         this.checkFatal(e)
+         console.warn('Failed handleOps, but non-FailedOp error', e)
++        // Citrate: a single-op bundle the chain refuses would be retried forever and stall
++        // every op behind it. Drop it on the chain's size refusal at once, or after
++        // CITRATE_MAX_SEND_FAILURES consecutive failures; a transient RPC error or a nonce race
++        // only counts (the op stays in the mempool and is retried).
++        if (userOps.length === 1 && citrateShouldDrop(userOps[0], e)) {
++          this.mempoolManager.removeUserOp(userOps[0])
++          console.warn(`Dropped a single-op bundle the chain refused sender=${userOps[0].sender}`)
++        }
+         return
+       }
+       const {
+@@ -186,8 +195,15 @@ export class BundleManager {
+   }
+ 
+   async createBundle (): Promise<[UserOperation[], StorageMap]> {
++    // Citrate (owner round 8 item 5, citrate-chain#627): a handleOps transaction may carry over
++    // CITRATE_MAX_BUNDLE_DATA bytes only when it holds exactly ONE op (a STARK membership mint).
++    // Large ops go first and ALONE; small ops fill a bundle up to CITRATE_MAX_BUNDLE_DATA.
+     const entries = this.mempoolManager.getSortedForInclusion()
++      .map((e, i) => ({ e, i, big: citrateOpBytes(e.userOp) > CITRATE_MAX_BUNDLE_DATA }))
++      .sort((a, b) => (a.big === b.big ? a.i - b.i : a.big ? -1 : 1))
++      .map(x => x.e)
+     const bundle: UserOperation[] = []
++    let bundleBytes = 0
+ 
+     // paymaster deposit should be enough for all UserOps in the bundle.
+     const paymasterDeposit: { [paymaster: string]: BigNumber } = {}
+@@ -280,9 +296,15 @@ export class BundleManager {
+       }
+       mergeStorageMap(storageMap, validationResult.storageMap)
+ 
++      const opBytes = citrateOpBytes(entry.userOp)
++      const big = opBytes > CITRATE_MAX_BUNDLE_DATA
++      if (big && bundle.length > 0) continue
++      if (!big && bundleBytes + opBytes > CITRATE_MAX_BUNDLE_DATA) continue
+       senders.add(entry.userOp.sender)
+       bundle.push(entry.userOp)
++      bundleBytes += opBytes
+       totalGas = newTotalGas
++      if (big) break
+     }
+     return [bundle, storageMap]
+   }
+@@ -327,3 +349,40 @@ export class BundleManager {
+     return userOpHashes
+   }
+ }
++
++/** Citrate: most handleOps calldata a multi-op bundle may carry (chain MAX_TX_DATA_BYTES 128 KiB less headroom). */
++export const CITRATE_MAX_BUNDLE_DATA = 120 * 1024
++
++/** Citrate: ABI-encoded size of one op inside handleOps (head + its four dynamic byte fields). */
++export function citrateOpBytes (op: UserOperation): number {
++  const len = (b: BytesLike | undefined): number => b == null ? 0 : citrateUtils.arrayify(b).length
++  const padded = (n: number): number => 32 + Math.ceil(n / 32) * 32
++  const initCode = op.factory != null ? 20 + len(op.factoryData) : 0
++  const pmAndData = op.paymaster != null ? 52 + len(op.paymasterData) : 0
++  return 32 + 9 * 32 + padded(initCode) + padded(len(op.callData)) + padded(pmAndData) + padded(len(op.signature))
++}
++
++/** Citrate: consecutive failed sends of a single-op bundle, per (sender, nonce). */
++export const CITRATE_MAX_SEND_FAILURES = 3
++const citrateSendFailures = new Map<string, number>()
++function citrateOpKey (op: UserOperation): string {
++  return `${op.sender.toLowerCase()}:${BigNumber.from(op.nonce).toHexString()}`
++}
++
++/**
++ * Citrate: whether a failed single-op bundle should leave the mempool: at once when the chain
++ * refused it for size (node mempool: "transaction data is N bytes; the maximum is M"; block
++ * rule: "its cap is M"), else after CITRATE_MAX_SEND_FAILURES consecutive failures.
++ */
++export function citrateShouldDrop (op: UserOperation, e: any): boolean {
++  const msg: string = String(e?.error?.message ?? e?.message ?? e ?? '')
++  if (/transaction data is \d+ bytes; the maximum is \d+|its cap is \d+/.test(msg)) return true
++  const key = citrateOpKey(op)
++  const n = (citrateSendFailures.get(key) ?? 0) + 1
++  citrateSendFailures.set(key, n)
++  if (n >= CITRATE_MAX_SEND_FAILURES) {
++    citrateSendFailures.delete(key)
++    return true
++  }
++  return false
++}

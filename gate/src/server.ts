@@ -23,6 +23,7 @@ import { createGateMetrics, type Metrics } from './metrics.js';
 import { AlertWatcher } from './alerts.js';
 import { isTrustedProxy } from './netmatch.js';
 import { log } from './log.js';
+import { opSizeVerdict, type OpLike } from './op-size.js';
 
 /**
  * BUN-B-012: the gate proxies *any* JSON-RPC method to the upstream bundler,
@@ -61,7 +62,14 @@ export interface GateDeps {
   metrics: Metrics;
 }
 
-const MAX_BODY_BYTES = 256 * 1024;
+export const MAX_BODY_BYTES = 256 * 1024;
+/**
+ * Owner round 8 item 5: a member's STARK mint UserOp is ~1.3 MB of JSON. Bodies over
+ * MAX_BODY_BYTES are read up to this size and forwarded only for the two methods that carry
+ * a UserOp; every other method keeps MAX_BODY_BYTES.
+ */
+export const MAX_LARGE_BODY_BYTES = 3 * 1024 * 1024;
+const LARGE_BODY_METHODS = new Set(['eth_sendUserOperation', 'eth_estimateUserOperationGas']);
 
 async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
@@ -69,7 +77,7 @@ async function readBody(req: IncomingMessage): Promise<string> {
   for await (const chunk of req) {
     const buf = chunk as Buffer;
     size += buf.length;
-    if (size > MAX_BODY_BYTES) throw new Error('payload too large');
+    if (size > MAX_LARGE_BODY_BYTES) throw new Error('payload too large');
     chunks.push(buf);
   }
   return Buffer.concat(chunks).toString('utf8');
@@ -211,11 +219,17 @@ export function createGateHandler(deps: GateDeps) {
       rpcError(res, null, -32600, 'payload too large');
       return;
     }
+    const large = Buffer.byteLength(raw) > MAX_BODY_BYTES;
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      rpcError(res, null, -32700, 'parse error');
+      if (large) rpcError(res, null, -32600, 'payload too large');
+      else rpcError(res, null, -32700, 'parse error');
+      return;
+    }
+    if (large && (Array.isArray(parsed) || !LARGE_BODY_METHODS.has(String((parsed as JsonRpcRequest)?.method)))) {
+      rpcError(res, null, -32600, 'payload too large');
       return;
     }
     // ── Batch guard (BUN-B-002) ────────────────────────────────────
@@ -295,6 +309,19 @@ export function createGateHandler(deps: GateDeps) {
         metrics.inc('bundler_gate_rate_limited_total', { bucket: 'key' });
         log('warn', 'rate limited', { ip, method, bucket: 'key', used: keyLimit.used });
         rpcError(res, id, -32005, 'rate limit exceeded (per-key)');
+        return;
+      }
+    }
+
+    // ── Chain size rule (REVIEWER-C2 on #19; citrate-chain#627) ────
+    // Every op, self-paid or sponsored, must fit the chain's rule as the single-op bundle
+    // the bundler will send; otherwise the chain refuses the bundle.
+    if (method === 'eth_sendUserOperation' || method === 'eth_estimateUserOperationGas') {
+      const v = opSizeVerdict((rpc.params?.[0] ?? {}) as OpLike, config.mintContract ?? null);
+      if (!v.ok) {
+        metrics.inc('bundler_gate_requests_total', { method, outcome: 'rejected' });
+        log('warn', 'op size reject', { ip, bytes: v.bytes, reason: v.reason });
+        rpcError(res, id, -32602, `op size: ${v.reason ?? 'refused'}`);
         return;
       }
     }

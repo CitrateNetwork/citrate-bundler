@@ -43,6 +43,11 @@ export interface GateConfig {
   precheckFailOpen: boolean;
   /** Optional webhook for threshold alerts (Slack/Discord/ntfy-compatible JSON POST). */
   alertWebhookUrl?: string;
+  /**
+   * GATE_MINT_CONTRACT: the TOK1B MemberSBTv2 (book). The only target of a UserOp whose
+   * single-op handleOps may exceed 128 KiB (citrate-chain#627); unset = none may.
+   */
+  mintContract?: string;
   /** Alert when the paymaster's EntryPoint deposit drops below this (wei). */
   paymasterDepositAlertWei: bigint;
   /** Alert when the operator EOA balance drops below this (wei). */
@@ -145,6 +150,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     chainRpcUrl: env.BUNDLER_NETWORK_RPC ?? 'https://rpc.citrate.ai',
     redisUrl: redisUrl || 'redis://localhost:6379',
     ...(paymaster ? { paymaster } : {}),
+    ...(env.GATE_MINT_CONTRACT?.trim() ? { mintContract: env.GATE_MINT_CONTRACT.trim() } : {}),
     paymasterKind,
     ...(entryPoint ? { entryPoint } : {}),
     ...(env.BUNDLER_OPERATOR_ADDRESS

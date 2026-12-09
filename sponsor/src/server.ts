@@ -23,6 +23,13 @@ import { ERR_INTERNAL, SponsorError, type Sponsor } from './sponsor.js';
 import { type SponsorKey } from './sponsor-key.js';
 
 const MAX_BODY_BYTES = 64 * 1024;
+/**
+ * A body over MAX_BODY_BYTES is read up to this size and accepted only for the two pm_
+ * methods (a STARK mint op is ~1.3 MB of JSON; sponsor.ts admits its callData only in the
+ * mint shape). Owner round 8 item 5.
+ */
+export const MAX_LARGE_BODY_BYTES = 3 * 1024 * 1024;
+const LARGE_BODY_METHODS = new Set(['pm_getPaymasterStubData', 'pm_getPaymasterData']);
 
 export interface ServerDeps {
   config: SponsorConfig;
@@ -56,7 +63,7 @@ function readBody(req: IncomingMessage): Promise<string | null> {
     let done = false;
     req.on('data', (c: Buffer) => {
       size += c.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > MAX_LARGE_BODY_BYTES) {
         if (!done) {
           done = true;
           resolve(null);
@@ -143,15 +150,24 @@ export function createSponsorServer(deps: ServerDeps): Server {
         send(res, 413, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'request too large' } });
         return;
       }
+      const tooLarge = () => send(res, 413, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'request too large' } });
       let msg: { id?: unknown; method?: unknown; params?: unknown };
       try {
         msg = JSON.parse(raw) as typeof msg;
       } catch {
+        if (Buffer.byteLength(raw) > MAX_BODY_BYTES) {
+          tooLarge();
+          return;
+        }
         send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } });
         return;
       }
       if (typeof msg !== 'object' || msg === null || Array.isArray(msg)) {
         send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'one JSON-RPC request per call' } });
+        return;
+      }
+      if (Buffer.byteLength(raw) > MAX_BODY_BYTES && !LARGE_BODY_METHODS.has(String(msg.method))) {
+        tooLarge();
         return;
       }
       const id = typeof msg.id === 'number' || typeof msg.id === 'string' ? msg.id : null;

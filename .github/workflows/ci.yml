@@ -34,3 +34,19 @@ jobs:
       working-directory: sponsor
       node-version: '24'
       lint-script: ''
+
+  # REVIEWER-C2 on #19: every patches/*.patch is applied to the pinned upstream bundler
+  # (Dockerfile BUNDLER_REPO/BUNDLER_REF) and the upstream typecheck build runs, so a patch
+  # that applies but does not compile can never pass green.
+  upstream-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Apply all patches to the pinned upstream and run lerna-tsc
+        run: bash scripts/upstream-build-check.sh "$RUNNER_TEMP/upstream"

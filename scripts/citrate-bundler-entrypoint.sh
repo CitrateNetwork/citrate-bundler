@@ -95,6 +95,9 @@ chmod 0400 "${CFG_DIR}/mnemonic.txt"
 #   MIN_UNSTAKE_DELAY = 86400 s (1 day)
 # If no beneficiary supplied, the bundler defaults to the operator EOA.
 # Leave the field as an empty string to trigger that.
+# maxBundleGas 25M (owner round 8 item 5): one STARK membership mint op needs ~15-20M gas
+# (~10M of calldata for the ~630 KB op, the 0x0131 verify, memory copies); the chain's
+# producer block gas limit is 30M.
 cat > "${CFG_DIR}/bundler.config.json" <<JSON
 {
   "gasFactor": "1",
@@ -104,7 +107,7 @@ cat > "${CFG_DIR}/bundler.config.json" <<JSON
   "beneficiary": "${BENEFICIARY}",
   "minBalance": "1",
   "mnemonic": "./localconfig/mnemonic.txt",
-  "maxBundleGas": 5000000,
+  "maxBundleGas": 25000000,
   "minStake": "1000000000000000000",
   "minUnstakeDelay": 86400,
   "autoBundleInterval": ${AUTO_BUNDLE_INTERVAL},
