@@ -108,11 +108,21 @@ services:
       SPONSOR_DAILY_BUDGET_WEI: ${SPONSOR_DAILY_BUDGET_WEI}
       SPONSOR_DEPOSIT_FLOOR_WEI: ${SPONSOR_DEPOSIT_FLOOR_WEI}
       SPONSOR_MAX_COST_PER_OP_WEI: ${SPONSOR_MAX_COST_PER_OP_WEI}
+      # Soak AttestorRegistry fallback (citrate-identity#87): the attestor PQAccount's profile.
+      SPONSOR_ATTESTOR_ACCOUNT: ${SPONSOR_ATTESTOR_ACCOUNT:-}
+      SPONSOR_ATTESTOR_LIMIT_PER_HOUR: ${SPONSOR_ATTESTOR_LIMIT_PER_HOUR:-}
+      SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI: ${SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI:-}
+      SPONSOR_ATTESTOR_MAX_FEE_PER_GAS_WEI: ${SPONSOR_ATTESTOR_MAX_FEE_PER_GAS_WEI:-}
       SPONSOR_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
-      # Caddy is the only peer allowed to name the client IP (X-Real-IP).
-      SPONSOR_TRUSTED_PROXIES: ${SPONSOR_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      # Caddy is the only peer allowed to name the client IP (X-Real-IP): its fixed
+      # address on the dedicated sponsor_edge network, nothing else.
+      SPONSOR_TRUSTED_PROXIES: ${SPONSOR_TRUSTED_PROXIES:-172.31.250.2/32}
     volumes:
       - ${PAYMASTER_SPONSOR_SEED_HOST_FILE:-/etc/citrate-paymaster-sponsor/sponsor.seed}:/run/secrets/sponsor.seed:ro
+    networks:
+      default: {}
+      sponsor_edge:
+        ipv4_address: 172.31.250.3
     expose:
       - "3002"
     depends_on:
@@ -152,6 +162,20 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    networks:
+      default: {}
+      # Fixed address: the sponsor trusts X-Real-IP from 172.31.250.2 only.
+      sponsor_edge:
+        ipv4_address: 172.31.250.2
+
+# Dedicated caddy<->sponsor network with a fixed /29, so the sponsor's trusted
+# proxy is one address (not every private range on the host).
+networks:
+  default: {}
+  sponsor_edge:
+    ipam:
+      config:
+        - subnet: 172.31.250.0/29
 
 volumes:
   redis_data:

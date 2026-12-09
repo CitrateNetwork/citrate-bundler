@@ -141,7 +141,12 @@ export function createSponsor(deps: SponsorDeps) {
     if (calls) refuse(calls, op.sender);
 
     const maxCost = maxCostWei(op, config.pmVerificationGas, config.pmPostOpGas);
-    const cap = config.maxCostPerOpWei < state.maxCostPerOp ? config.maxCostPerOpWei : state.maxCostPerOp;
+    // The attestor account has its own service cap (sized for a mint) under a fee ceiling;
+    // the on-chain maxCostPerOp still bounds every op.
+    const att = config.attestor && isAddressEqual(op.sender, config.attestor.account) ? config.attestor : null;
+    if (att && op.maxFeePerGas > att.maxFeePerGasWei) refuse('fee_above_attestor_ceiling', op.sender);
+    const service = att ? att.maxCostPerOpWei : config.maxCostPerOpWei;
+    const cap = service < state.maxCostPerOp ? service : state.maxCostPerOp;
     if (maxCost === 0n) refuse('zero_cost_op', op.sender);
     if (maxCost > cap) refuse('cost_above_cap', op.sender);
     if (state.deposit < config.depositFloorWei + maxCost) {
@@ -179,7 +184,11 @@ export function createSponsor(deps: SponsorDeps) {
       redis,
       'account',
       op.sender.toLowerCase(),
-      { limit: config.accountLimitPerHour, windowSec: 3600 },
+      {
+        limit:
+          config.attestor && isAddressEqual(op.sender, config.attestor.account) ? config.attestor.limitPerHour : config.accountLimitPerHour,
+        windowSec: 3600,
+      },
       { baseSec: config.backoffBaseSec, maxSec: config.backoffMaxSec },
       now(),
     );

@@ -209,6 +209,25 @@ R3 gate satisfied: metrics + alerts exist BEFORE any RP integrates.
 5. the paymaster's own `sponsorDigest(op)` (eth_call) equals the digest the
    service computed.
 
+**Attestor mint profile** (soak AttestorRegistry fallback, lead decision
+2026-12-09T12:39:58Z (3); citrate-identity#87 sends
+`execute(MemberSBTv2, 0, mintByAttestor(member, personTag))` from the
+`role:InitialAttestor` PQAccount):
+
+- rule: `{"name":"attestor-mint","target":"<MemberSBTv2>","selectors":["0xcf0c16a7"],"senders":["<role:InitialAttestor>"]}`.
+  The boot refuses any rule with `0xcf0c16a7` that is not scoped to exactly
+  `SPONSOR_ATTESTOR_ACCOUNT` (another sender's op would revert in the SBT and
+  still burn sponsored gas).
+- `SPONSOR_ATTESTOR_ACCOUNT` = the role:InitialAttestor address (book);
+  `SPONSOR_ATTESTOR_LIMIT_PER_HOUR` (default 600);
+  `SPONSOR_ATTESTOR_MAX_FEE_PER_GAS_WEI` (the attestor's fee ceiling; higher
+  fees are refused); `SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI` must cover
+  2.6M gas (1.5M call + 1M verification + 100k pre-verification) plus the
+  paymaster gas at that ceiling (the boot refuses less). CUTOVER: D/10000
+  unless that is lower, then D/5000 for the attestor only.
+- The on-chain `maxCostPerOp` still bounds every op: it must be at least the
+  attestor cap, or attestor mints are refused (`cost_above_cap`).
+
 API (Caddy `https://<BUNDLER_HOST>/paymaster`): ERC-7677
 `pm_getPaymasterStubData` and `pm_getPaymasterData` with the v0.7 unpacked
 UserOperation, plus `pm_supportedEntryPoints`; `GET /paymaster/healthz`.

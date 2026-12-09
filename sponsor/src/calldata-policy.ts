@@ -6,6 +6,12 @@
  *   { "name": "account-setup",   "target": "self",     "selectors": ["0x..."] }  // rotate, cancelRecovery
  *   { "name": "membership-mint", "target": "0x<addr>", "selectors": ["0x..."] }  // MemberSBTv2 mint
  *   { "name": "transfer",        "nativeTransfer": true }                         // value, empty data
+ *   { "name": "attestor-mint",   "target": "0x<sbt>",  "selectors": ["0xcf0c16a7"],
+ *     "senders": ["0x<attestor>"] }   // MemberSBTv2.mintByAttestor, only from the attestor account
+ *
+ * `senders` (optional, non-empty, distinct) limits a rule to those PQAccounts: a call only one
+ * account can make succeed (mintByAttestor authorises msg.sender) is never sponsored for
+ * anyone else, whose op would revert in execution and still burn sponsored gas.
  *
  * - A native transfer must move value (> 0), carry no data, and go to a deployed block-0-factory
  *   PQAccount (a clone of the pinned implementation): under the bootstrap-only EOA rule (E-6)
@@ -53,6 +59,7 @@ export interface AllowRule {
   target?: 'self' | Address;
   selectors?: readonly Hex[];
   nativeTransfer?: boolean;
+  senders?: readonly Address[];
 }
 
 export type CallRefusal =
@@ -82,13 +89,22 @@ export function parseAllowRules(json: string): AllowRule[] {
     if (typeof r !== 'object' || r === null) throw new Error(`rule ${i}: must be an object`);
     const o = r as Record<string, unknown>;
     if (typeof o.name !== 'string' || o.name.length === 0) throw new Error(`rule ${i}: name required`);
-    const keys = Object.keys(o).filter((k) => !['name', 'target', 'selectors', 'nativeTransfer'].includes(k));
+    const keys = Object.keys(o).filter((k) => !['name', 'target', 'selectors', 'nativeTransfer', 'senders'].includes(k));
+    let senders: Address[] | undefined;
+    if (o.senders !== undefined) {
+      if (!Array.isArray(o.senders) || o.senders.length === 0) throw new Error(`rule ${i}: senders must be a non-empty array`);
+      senders = o.senders.map((a) => {
+        if (typeof a !== 'string' || !isAddress(a, { strict: false })) throw new Error(`rule ${i}: sender ${String(a)} is not an address`);
+        return getAddress(a);
+      });
+      if (new Set(senders).size !== senders.length) throw new Error(`rule ${i}: senders repeat`);
+    }
     if (keys.length > 0) throw new Error(`rule ${i}: unknown field ${keys[0]}`);
     if (o.nativeTransfer === true) {
       if (o.target !== undefined || o.selectors !== undefined) {
         throw new Error(`rule ${i}: a nativeTransfer rule takes no target or selectors`);
       }
-      return { name: o.name, nativeTransfer: true };
+      return { name: o.name, nativeTransfer: true, ...(senders ? { senders } : {}) };
     }
     if (o.nativeTransfer !== undefined) throw new Error(`rule ${i}: nativeTransfer must be true or absent`);
     let target: 'self' | Address;
@@ -100,7 +116,7 @@ export function parseAllowRules(json: string): AllowRule[] {
       if (typeof s !== 'string' || !/^0x[0-9a-fA-F]{8}$/.test(s)) throw new Error(`rule ${i}: selector ${String(s)} is not 4 bytes`);
       return s.toLowerCase() as Hex;
     });
-    return { name: o.name, target, selectors };
+    return { name: o.name, target, selectors, ...(senders ? { senders } : {}) };
   });
 }
 
@@ -126,6 +142,7 @@ export function decodeCalls(callData: Hex, deploying: boolean): Call[] | CallRef
 }
 
 function ruleMatches(rule: AllowRule, call: Call, sender: Address): boolean {
+  if (rule.senders && !rule.senders.some((s) => isAddressEqual(s, sender))) return false;
   if (rule.nativeTransfer) return call.data === '0x' && call.value > 0n;
   if (call.data.length < 10) return false;
   const target = rule.target === 'self' ? sender : rule.target;
