@@ -63,6 +63,8 @@ services:
       BUNDLER_NETWORK_RPC: ${BUNDLER_NETWORK_RPC}
       BUNDLER_ENTRYPOINT: ${BUNDLER_ENTRYPOINT}
       CITRATE_AA_PAYMASTER: ${CITRATE_AA_PAYMASTER}
+      # citrate (r1007 CitratePaymaster) | tok1b-verifying (TOK1B block-0 paymaster)
+      CITRATE_AA_PAYMASTER_KIND: ${CITRATE_AA_PAYMASTER_KIND:-citrate}
       BUNDLER_OPERATOR_ADDRESS: ${BUNDLER_OPERATOR_ADDRESS:-}
       GATE_REQUIRE_API_KEY: ${GATE_REQUIRE_API_KEY:-true}
       # PBA-L3b-I04: the gate re-checks the bundler's posture at boot.
