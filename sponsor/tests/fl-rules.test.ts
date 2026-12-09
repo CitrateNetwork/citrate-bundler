@@ -63,3 +63,23 @@ describe('sender-scoped FL rules', () => {
     }
   });
 });
+
+describe('the value cap bounds the whole op, not each call (review note on #20)', () => {
+  const batch = (calls: [Address, bigint, Hex][]) =>
+    encodeFunctionData({
+      abi: PQ_ACCOUNT_EXEC_ABI,
+      functionName: 'executeBatch',
+      args: [calls.map((c) => c[0]), calls.map((c) => c[1]), calls.map((c) => c[2])],
+    });
+
+  it('two capped calls in one batch may not move more than the cap together', async () => {
+    const half = BOND / 2n;
+    expect(await checkCalls(rules, coordinator, batch([[MARKET, half, POST_PAYOUT], [MARKET, half, POST_PAYOUT]]), false, isPq)).toBeNull();
+    expect(await checkCalls(rules, coordinator, batch([[MARKET, BOND, POST_PAYOUT], [MARKET, BOND, POST_PAYOUT]]), false, isPq)).toBe(
+      'value_on_contract_call',
+    );
+    expect(await checkCalls(rules, coordinator, batch([[MARKET, BOND, POST_PAYOUT], [MARKET, 1n, POST_PAYOUT]]), false, isPq)).toBe(
+      'value_on_contract_call',
+    );
+  });
+});
