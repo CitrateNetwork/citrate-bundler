@@ -1,0 +1,142 @@
+/**
+ * Sponsorship service configuration. Fail closed: any missing or malformed value refuses the
+ * boot, in every environment (there is no "dev mode" that signs with a partial policy).
+ *
+ * Amounts are SALT in wei (18 decimals) and come only from here (supply-scale rule
+ * 2026-11-30: one place per amount; nothing is hard-coded in the policy code).
+ *
+ * The sponsor key is a FILE path (PAYMASTER_SPONSOR_SEED_FILE), never a value in env.
+ */
+import { getAddress, isAddress, type Address } from 'viem';
+
+import { parseAllowRules, type AllowRule } from './calldata-policy.js';
+import { type PqTlsMode } from './chain.js';
+
+export interface SponsorConfig {
+  production: boolean;
+  port: number;
+  chainId: bigint;
+  rpcUrl: string;
+  rpcTls: PqTlsMode;
+  rpcAllowPlaintextLocal: boolean;
+  paymaster: Address;
+  entryPoint: Address;
+  factory: Address;
+  implementation: Address;
+  seedFile: string;
+  allowRules: AllowRule[];
+  dailyBudgetWei: bigint;
+  depositFloorWei: bigint;
+  maxCostPerOpWei: bigint;
+  pmVerificationGas: bigint;
+  pmPostOpGas: bigint;
+  validitySec: number;
+  redisUrl: string;
+  trustedProxies: string[];
+  accountLimitPerHour: number;
+  ipLimitPerMinute: number;
+  backoffBaseSec: number;
+  backoffMaxSec: number;
+  stateCacheMs: number;
+}
+
+export type SponsorEnv = Record<string, string | undefined>;
+
+export function loadConfig(env: SponsorEnv): SponsorConfig {
+  const errors: string[] = [];
+  const production = env.NODE_ENV === 'production' || env.CITRATE_ENV === 'production';
+
+  const str = (k: string): string => {
+    const v = (env[k] ?? '').trim();
+    if (!v) errors.push(`${k} is required`);
+    return v;
+  };
+  const addr = (k: string): Address => {
+    const v = str(k);
+    if (v && !isAddress(v, { strict: false })) errors.push(`${k} must be a 20-byte 0x address`);
+    if (/^0x0{40}$/i.test(v)) errors.push(`${k} must not be the zero address`);
+    return (v && isAddress(v, { strict: false }) ? getAddress(v) : '0x0000000000000000000000000000000000000000') as Address;
+  };
+  const wei = (k: string): bigint => {
+    const v = str(k);
+    if (v && !/^[0-9]{1,40}$/.test(v)) {
+      errors.push(`${k} must be a decimal amount in wei`);
+      return 0n;
+    }
+    const n = v ? BigInt(v) : 0n;
+    if (v && n === 0n) errors.push(`${k} must be greater than zero`);
+    return n;
+  };
+  const int = (k: string, dflt: number, min: number, max: number): number => {
+    const raw = (env[k] ?? '').trim();
+    if (!raw) return dflt;
+    if (!/^[0-9]+$/.test(raw) || Number(raw) < min || Number(raw) > max) {
+      errors.push(`${k} must be an integer in [${min}, ${max}]`);
+      return dflt;
+    }
+    return Number(raw);
+  };
+  const bool = (k: string): boolean => {
+    const raw = (env[k] ?? '').trim();
+    if (raw && raw !== 'true' && raw !== 'false') errors.push(`${k} must be true or false`);
+    return raw === 'true';
+  };
+
+  const chainIdRaw = str('PAYMASTER_CHAIN_ID');
+  if (chainIdRaw && !/^[1-9][0-9]{0,18}$/.test(chainIdRaw)) errors.push('PAYMASTER_CHAIN_ID must be a positive integer');
+  const tlsRaw = (env.PAYMASTER_RPC_TLS ?? 'required').trim();
+  if (tlsRaw !== 'required' && tlsRaw !== 'preferred') errors.push('PAYMASTER_RPC_TLS must be required or preferred');
+  const rpcAllowPlaintextLocal = bool('PAYMASTER_RPC_ALLOW_PLAINTEXT_LOCAL');
+  if (production && tlsRaw !== 'required') errors.push('PAYMASTER_RPC_TLS must be required in production');
+  if (production && rpcAllowPlaintextLocal) errors.push('PAYMASTER_RPC_ALLOW_PLAINTEXT_LOCAL is refused in production');
+  const rpcUrl = str('PAYMASTER_RPC_URL');
+
+  let allowRules: AllowRule[] = [];
+  const rulesRaw = str('SPONSOR_ALLOW_RULES');
+  if (rulesRaw) {
+    try {
+      allowRules = parseAllowRules(rulesRaw);
+    } catch (e) {
+      errors.push((e as Error).message);
+    }
+  }
+
+  const cfg: SponsorConfig = {
+    production,
+    port: int('SPONSOR_PORT', 3002, 1, 65535),
+    chainId: chainIdRaw && /^[1-9][0-9]{0,18}$/.test(chainIdRaw) ? BigInt(chainIdRaw) : 0n,
+    rpcUrl,
+    rpcTls: tlsRaw === 'preferred' ? 'preferred' : 'required',
+    rpcAllowPlaintextLocal,
+    paymaster: addr('PAYMASTER_ADDRESS'),
+    entryPoint: addr('PAYMASTER_ENTRY_POINT'),
+    factory: addr('PQ_ACCOUNT_FACTORY'),
+    implementation: addr('PQ_ACCOUNT_IMPLEMENTATION'),
+    seedFile: str('PAYMASTER_SPONSOR_SEED_FILE'),
+    allowRules,
+    dailyBudgetWei: wei('SPONSOR_DAILY_BUDGET_WEI'),
+    depositFloorWei: wei('SPONSOR_DEPOSIT_FLOOR_WEI'),
+    maxCostPerOpWei: wei('SPONSOR_MAX_COST_PER_OP_WEI'),
+    pmVerificationGas: BigInt(int('SPONSOR_PM_VERIFICATION_GAS', 150_000, 50_000, 2_000_000)),
+    pmPostOpGas: BigInt(int('SPONSOR_PM_POSTOP_GAS', 0, 0, 1_000_000)),
+    validitySec: int('SPONSOR_VALIDITY_SEC', 600, 60, 3600),
+    redisUrl: str('SPONSOR_REDIS_URL'),
+    trustedProxies: (env.SPONSOR_TRUSTED_PROXIES ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    accountLimitPerHour: int('SPONSOR_ACCOUNT_LIMIT_PER_HOUR', 10, 1, 10_000),
+    ipLimitPerMinute: int('SPONSOR_IP_LIMIT_PER_MINUTE', 30, 1, 10_000),
+    backoffBaseSec: int('SPONSOR_BACKOFF_BASE_SEC', 60, 1, 86_400),
+    backoffMaxSec: int('SPONSOR_BACKOFF_MAX_SEC', 86_400, 1, 7 * 86_400),
+    stateCacheMs: int('SPONSOR_STATE_CACHE_MS', 15_000, 0, 300_000),
+  };
+  if (cfg.maxCostPerOpWei > cfg.dailyBudgetWei && cfg.dailyBudgetWei > 0n) {
+    errors.push('SPONSOR_MAX_COST_PER_OP_WEI must not exceed SPONSOR_DAILY_BUDGET_WEI');
+  }
+  if (cfg.backoffBaseSec > cfg.backoffMaxSec) errors.push('SPONSOR_BACKOFF_BASE_SEC must not exceed SPONSOR_BACKOFF_MAX_SEC');
+  if (errors.length > 0) {
+    throw new Error('Refusing to start the paymaster sponsor with unsafe config:\n  - ' + errors.join('\n  - '));
+  }
+  return cfg;
+}
