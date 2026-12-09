@@ -1,7 +1,10 @@
 # citrate-bundler — production docker-compose for bundler.citrate.ai.
 #
-# Three services:
+# Services:
 #   bundler  — eth-infinitism bundler v0.7 (this repo's Dockerfile)
+#   gate     — auth / rate-limit / paymaster pre-check sidecar (gate/)
+#   sponsor  — TOK1B paymaster sponsorship signer, ML-DSA-65 (sponsor/;
+#              off unless the `sponsor` profile is enabled)
 #   redis    — backing store for the Citrate auth sidecar's
 #              rate-limit counters + paymaster pre-check cache
 #              (slice B; declared here so the bundler boot finds it
@@ -80,6 +83,43 @@ services:
         condition: service_healthy
       bundler:
         condition: service_started
+
+  # TOK1B paymaster sponsorship service (owner R7 8b; DEPLOY.md "Paymaster
+  # sponsorship service"). Signs Tok1bVerifyingPaymaster sponsorships for
+  # block-0-factory PQAccounts with the ML-DSA-65 sponsor key. The key is a
+  # FILE on the host (64 hex chars, owner-only, uid 1000), bind-mounted
+  # read-only; it is never in .env or the environment. Opt-in profile so an
+  # r1007 deploy of this compose file does not start it.
+  sponsor:
+    profiles: ["sponsor"]
+    build:
+      context: ./sponsor
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      SPONSOR_PORT: "3002"
+      PAYMASTER_CHAIN_ID: ${PAYMASTER_CHAIN_ID}
+      PAYMASTER_RPC_URL: ${PAYMASTER_RPC_URL}
+      PAYMASTER_ADDRESS: ${PAYMASTER_ADDRESS}
+      PAYMASTER_ENTRY_POINT: ${PAYMASTER_ENTRY_POINT}
+      PQ_ACCOUNT_FACTORY: ${PQ_ACCOUNT_FACTORY}
+      PQ_ACCOUNT_IMPLEMENTATION: ${PQ_ACCOUNT_IMPLEMENTATION}
+      PAYMASTER_SPONSOR_SEED_FILE: /run/secrets/sponsor.seed
+      SPONSOR_ALLOW_RULES: ${SPONSOR_ALLOW_RULES}
+      SPONSOR_DAILY_BUDGET_WEI: ${SPONSOR_DAILY_BUDGET_WEI}
+      SPONSOR_DEPOSIT_FLOOR_WEI: ${SPONSOR_DEPOSIT_FLOOR_WEI}
+      SPONSOR_MAX_COST_PER_OP_WEI: ${SPONSOR_MAX_COST_PER_OP_WEI}
+      SPONSOR_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      # Caddy is the only peer allowed to name the client IP (X-Real-IP).
+      SPONSOR_TRUSTED_PROXIES: ${SPONSOR_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+    volumes:
+      - ${PAYMASTER_SPONSOR_SEED_HOST_FILE:-/etc/citrate-paymaster-sponsor/sponsor.seed}:/run/secrets/sponsor.seed:ro
+    expose:
+      - "3002"
+    depends_on:
+      redis:
+        condition: service_healthy
 
   redis:
     image: redis:7-alpine

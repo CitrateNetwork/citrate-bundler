@@ -48,11 +48,16 @@ if (/--immutable\s*\|\|\s*yarn\s+install/.test(df)) {
   );
 }
 
-// ── 3: gate Dockerfile ──────────────────────────────────────────────
-const gateDf = readFileSync(join(root, 'gate', 'Dockerfile'), 'utf8');
-for (const line of gateDf.split('\n')) {
-  if (/^\s*RUN\s+npm\s+install\b/.test(line)) {
-    problems.push(`gate/Dockerfile: "${line.trim()}" — use \`npm ci\` for a lockfile-exact install`);
+// ── 3: gate + sponsor Dockerfiles ───────────────────────────────────
+for (const svc of ['gate', 'sponsor']) {
+  const svcDf = readFileSync(join(root, svc, 'Dockerfile'), 'utf8');
+  if (!/^\s*RUN\s+npm\s+ci\b/m.test(svcDf)) {
+    problems.push(`${svc}/Dockerfile: no lockfile-exact \`npm ci\` install`);
+  }
+  for (const line of svcDf.split('\n')) {
+    if (/^\s*RUN\s+npm\s+install\b/.test(line)) {
+      problems.push(`${svc}/Dockerfile: "${line.trim()}" — use \`npm ci\` for a lockfile-exact install`);
+    }
   }
 }
 

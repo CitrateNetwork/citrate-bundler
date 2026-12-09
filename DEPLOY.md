@@ -186,3 +186,49 @@ docker compose exec gate wget -qO- http://localhost:3001/metrics | head
 ```
 
 R3 gate satisfied: metrics + alerts exist BEFORE any RP integrates.
+
+## Paymaster sponsorship service (TOK1B soak, 2026-12-09)
+
+`sponsor/` signs sponsorships for the block-0 `Tok1bVerifyingPaymaster`
+(owner round 7 item 8b). The contract accepts only an ML-DSA-65 signature
+(FIPS 204 context `citrate-paymaster/v1`) by the key whose keccak256 is its
+`sponsorPkHash`; this service holds that key and approves an op only when:
+
+1. the sender is a PQAccount the block-0 `PQAccountFactory` created (the op
+   deploys it through `createAccount`, or the caller names the account's
+   `createAccount` data in the ERC-7677 context and the code at the sender is
+   the factory clone of the pinned implementation);
+2. every call is on `SPONSOR_ALLOW_RULES` (account setup on itself, the
+   membership mint, native transfers to another factory PQAccount);
+3. `maxCost` is within `SPONSOR_MAX_COST_PER_OP_WEI` and the on-chain
+   `maxCostPerOp`, the paymaster is not paused, and its EntryPoint deposit
+   stays at or above `SPONSOR_DEPOSIT_FLOOR_WEI` after the op;
+4. the caller's IP and the account are under their rate limits (lockouts
+   double per excursion, `SPONSOR_BACKOFF_*`), and the UTC-day budget
+   `SPONSOR_DAILY_BUDGET_WEI` has room (reserved before signing);
+5. the paymaster's own `sponsorDigest(op)` (eth_call) equals the digest the
+   service computed.
+
+API (Caddy `https://<BUNDLER_HOST>/paymaster`): ERC-7677
+`pm_getPaymasterStubData` and `pm_getPaymasterData` with the v0.7 unpacked
+UserOperation, plus `pm_supportedEntryPoints`; `GET /paymaster/healthz`.
+
+Outbound: the only outbound calls are JSON-RPC reads to `PAYMASTER_RPC_URL`
+over TLS 1.3 offering only the hybrid `X25519MLKEM768` group (production
+refuses anything else). Logs carry addresses, reasons, amounts and digests,
+never key material.
+
+Go-day steps (OWNER; live host change):
+
+```bash
+# 1. the seed file (64 hex chars, uid 1000, mode 0400); never in .env or argv
+op read "op://citrate-soak/<item id>/ml_dsa_65_seed" | ssh citrate-bundler \
+  'umask 077; install -d -m 700 -o 1000 -g 1000 /etc/citrate-paymaster-sponsor; \
+   cat > /etc/citrate-paymaster-sponsor/sponsor.seed; \
+   chown 1000:1000 /etc/citrate-paymaster-sponsor/sponsor.seed; chmod 400 /etc/citrate-paymaster-sponsor/sponsor.seed'
+# 2. fill the "TOK1B paymaster sponsorship service" block of .env from the book
+# 3. start it; boot refuses unless the RPC chain id, the factory implementation,
+#    the paymaster entry point and the paymaster sponsorPkHash all match
+docker compose --profile sponsor up -d --build sponsor caddy
+curl -s https://bundler.citrate.ai/paymaster/healthz   # "status":"ok","keyMatches":true
+```

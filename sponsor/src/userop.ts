@@ -1,0 +1,146 @@
+/**
+ * ERC-4337 v0.7 UserOperation in the unpacked JSON-RPC form (what the
+ * eth-infinitism bundler and ERC-7677 paymaster services exchange), parsed
+ * strictly, and its packing into the on-chain `PackedUserOperation` the
+ * EntryPoint and Tok1bVerifyingPaymaster see.
+ *
+ * Every field is checked for shape here so later code never sees a malformed
+ * value: addresses are 20 bytes, quantities fit their on-chain widths
+ * (uint128 gas limits and fees, uint256 nonce and preVerificationGas), and
+ * byte strings are even-length hex with a size cap.
+ */
+import { concat, getAddress, isAddress, pad, toHex, type Address, type Hex } from 'viem';
+
+/** Largest initCode/callData the service will look at (a Config V2 initCode is far smaller). */
+export const MAX_BYTES_FIELD = 16 * 1024;
+
+export interface RpcUserOp {
+  sender: Address;
+  nonce: bigint;
+  factory: Address | null;
+  factoryData: Hex;
+  callData: Hex;
+  callGasLimit: bigint;
+  verificationGasLimit: bigint;
+  preVerificationGas: bigint;
+  maxFeePerGas: bigint;
+  maxPriorityFeePerGas: bigint;
+}
+
+export interface PackedUserOp {
+  sender: Address;
+  nonce: bigint;
+  initCode: Hex;
+  callData: Hex;
+  accountGasLimits: Hex;
+  preVerificationGas: bigint;
+  gasFees: Hex;
+  paymasterAndData: Hex;
+  signature: Hex;
+}
+
+export class UserOpError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UserOpError';
+  }
+}
+
+const U128 = (1n << 128n) - 1n;
+const U256 = (1n << 256n) - 1n;
+
+function quantity(v: unknown, name: string, max: bigint): bigint {
+  if (typeof v !== 'string' || !/^0x[0-9a-fA-F]{1,64}$/.test(v)) {
+    throw new UserOpError(`${name} must be a 0x hex quantity`);
+  }
+  const n = BigInt(v);
+  if (n > max) throw new UserOpError(`${name} is out of range`);
+  return n;
+}
+
+function bytes(v: unknown, name: string): Hex {
+  if (v === undefined || v === null) return '0x';
+  if (typeof v !== 'string' || !/^0x([0-9a-fA-F]{2})*$/.test(v)) {
+    throw new UserOpError(`${name} must be 0x-prefixed even-length hex`);
+  }
+  if ((v.length - 2) / 2 > MAX_BYTES_FIELD) throw new UserOpError(`${name} is too large`);
+  return v.toLowerCase() as Hex;
+}
+
+function address(v: unknown, name: string): Address {
+  if (typeof v !== 'string' || !isAddress(v, { strict: false })) {
+    throw new UserOpError(`${name} must be a 20-byte address`);
+  }
+  return getAddress(v);
+}
+
+/** Parse the unpacked v0.7 RPC form. Paymaster fields and the signature are ignored (we set them). */
+export function parseRpcUserOp(raw: unknown): RpcUserOp {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new UserOpError('userOp must be an object');
+  }
+  const o = raw as Record<string, unknown>;
+  if ('initCode' in o || 'paymasterAndData' in o) {
+    throw new UserOpError('use the v0.7 unpacked form (factory/factoryData, paymaster/paymasterData)');
+  }
+  const hasFactory = o.factory !== undefined && o.factory !== null && o.factory !== '0x';
+  const factory = hasFactory ? address(o.factory, 'factory') : null;
+  const factoryData = bytes(o.factoryData, 'factoryData');
+  if (!hasFactory && factoryData !== '0x') throw new UserOpError('factoryData without factory');
+  if (hasFactory && factoryData === '0x') throw new UserOpError('factory without factoryData');
+  const op: RpcUserOp = {
+    sender: address(o.sender, 'sender'),
+    nonce: quantity(o.nonce, 'nonce', U256),
+    factory,
+    factoryData,
+    callData: bytes(o.callData, 'callData'),
+    callGasLimit: quantity(o.callGasLimit, 'callGasLimit', U128),
+    verificationGasLimit: quantity(o.verificationGasLimit, 'verificationGasLimit', U128),
+    preVerificationGas: quantity(o.preVerificationGas, 'preVerificationGas', U256),
+    maxFeePerGas: quantity(o.maxFeePerGas, 'maxFeePerGas', U128),
+    maxPriorityFeePerGas: quantity(o.maxPriorityFeePerGas, 'maxPriorityFeePerGas', U128),
+  };
+  if (op.maxPriorityFeePerGas > op.maxFeePerGas) {
+    throw new UserOpError('maxPriorityFeePerGas exceeds maxFeePerGas');
+  }
+  return op;
+}
+
+function u128pair(hi: bigint, lo: bigint): Hex {
+  return pad(toHex((hi << 128n) | lo), { size: 32 });
+}
+
+/** The 52-byte head of paymasterAndData: paymaster | verification gas (16) | postOp gas (16). */
+export function paymasterHead(paymaster: Address, pmVerificationGas: bigint, pmPostOpGas: bigint): Hex {
+  if (pmVerificationGas > U128 || pmPostOpGas > U128) throw new UserOpError('paymaster gas out of range');
+  return concat([
+    getAddress(paymaster),
+    pad(toHex(pmVerificationGas), { size: 16 }),
+    pad(toHex(pmPostOpGas), { size: 16 }),
+  ]).toLowerCase() as Hex;
+}
+
+/** Pack for the EntryPoint (the signature is irrelevant to the sponsor digest; left empty). */
+export function packUserOp(op: RpcUserOp, paymasterAndData: Hex): PackedUserOp {
+  return {
+    sender: op.sender,
+    nonce: op.nonce,
+    initCode: op.factory ? (concat([op.factory, op.factoryData]).toLowerCase() as Hex) : '0x',
+    callData: op.callData,
+    accountGasLimits: u128pair(op.verificationGasLimit, op.callGasLimit),
+    preVerificationGas: op.preVerificationGas,
+    gasFees: u128pair(op.maxPriorityFeePerGas, op.maxFeePerGas),
+    paymasterAndData,
+    signature: '0x',
+  };
+}
+
+/**
+ * EntryPoint v0.7 `_getRequiredPrefund`: the most the EntryPoint can take from the
+ * paymaster deposit for this op (it is also the `maxCost` the paymaster's cap sees).
+ */
+export function maxCostWei(op: RpcUserOp, pmVerificationGas: bigint, pmPostOpGas: bigint): bigint {
+  const gas =
+    op.verificationGasLimit + op.callGasLimit + pmVerificationGas + pmPostOpGas + op.preVerificationGas;
+  return gas * op.maxFeePerGas;
+}
