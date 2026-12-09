@@ -10,6 +10,23 @@
 import { getAddress, isAddress, type Address } from 'viem';
 
 import { parseAllowRules, type AllowRule } from './calldata-policy.js';
+
+/** MemberSBTv2.mintByAttestor(address,bytes32). */
+export const MINT_BY_ATTESTOR_SELECTOR = '0xcf0c16a7';
+/**
+ * Gas one attestor mint op may need, before the paymaster's own: 1.5M call gas (anvil with the
+ * real contracts measured ~1.2-1.5M, citrate-identity#87) + 1M account verification (ML-DSA-65
+ * through 0x0123 + the EIP-191 co-signature) + 100k pre-verification.
+ */
+export const ATTESTOR_MIN_OP_GAS = 1_500_000n + 1_000_000n + 100_000n;
+
+/** The attestor PQAccount's sponsorship profile (lead decision 2026-12-09T12:39:58Z (3)). */
+export interface AttestorProfile {
+  account: Address;
+  limitPerHour: number;
+  maxCostPerOpWei: bigint;
+  maxFeePerGasWei: bigint;
+}
 import { type PqTlsMode } from './chain.js';
 
 export interface SponsorConfig {
@@ -38,6 +55,8 @@ export interface SponsorConfig {
   backoffBaseSec: number;
   backoffMaxSec: number;
   stateCacheMs: number;
+  /** Set only with SPONSOR_ATTESTOR_ACCOUNT; its own limit and cap, everyone else the global ones. */
+  attestor: AttestorProfile | null;
 }
 
 export type SponsorEnv = Record<string, string | undefined>;
@@ -130,7 +149,37 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
     backoffBaseSec: int('SPONSOR_BACKOFF_BASE_SEC', 60, 1, 86_400),
     backoffMaxSec: int('SPONSOR_BACKOFF_MAX_SEC', 86_400, 1, 7 * 86_400),
     stateCacheMs: int('SPONSOR_STATE_CACHE_MS', 15_000, 0, 300_000),
+    attestor: null,
   };
+  const attRaw = (env.SPONSOR_ATTESTOR_ACCOUNT ?? '').trim();
+  if (attRaw) {
+    const account = addr('SPONSOR_ATTESTOR_ACCOUNT');
+    const att: AttestorProfile = {
+      account,
+      limitPerHour: int('SPONSOR_ATTESTOR_LIMIT_PER_HOUR', 600, 1, 10_000),
+      maxCostPerOpWei: wei('SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI'),
+      maxFeePerGasWei: wei('SPONSOR_ATTESTOR_MAX_FEE_PER_GAS_WEI'),
+    };
+    const need = (ATTESTOR_MIN_OP_GAS + cfg.pmVerificationGas + cfg.pmPostOpGas) * att.maxFeePerGasWei;
+    if (att.maxFeePerGasWei > 0n && att.maxCostPerOpWei < need) {
+      errors.push(`SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI must cover ${ATTESTOR_MIN_OP_GAS} + paymaster gas at SPONSOR_ATTESTOR_MAX_FEE_PER_GAS_WEI (>= ${need})`);
+    }
+    if (cfg.dailyBudgetWei > 0n && att.maxCostPerOpWei > cfg.dailyBudgetWei) {
+      errors.push('SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI must not exceed SPONSOR_DAILY_BUDGET_WEI');
+    }
+    cfg.attestor = att;
+  } else {
+    for (const k of ['SPONSOR_ATTESTOR_LIMIT_PER_HOUR', 'SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI', 'SPONSOR_ATTESTOR_MAX_FEE_PER_GAS_WEI']) {
+      if ((env[k] ?? '').trim()) errors.push(`${k} is set without SPONSOR_ATTESTOR_ACCOUNT`);
+    }
+  }
+  // mintByAttestor is sponsored only from the attestor account: an unscoped rule (or one scoped
+  // to anyone else) would pay for ops MemberSBTv2 reverts.
+  for (const r of allowRules) {
+    if (!(r.selectors ?? []).includes(MINT_BY_ATTESTOR_SELECTOR)) continue;
+    const only = cfg.attestor && r.senders?.length === 1 && r.senders[0]?.toLowerCase() === cfg.attestor.account.toLowerCase();
+    if (!only) errors.push(`rule ${r.name}: mintByAttestor may only be allowed with senders = [SPONSOR_ATTESTOR_ACCOUNT]`);
+  }
   if (cfg.maxCostPerOpWei > cfg.dailyBudgetWei && cfg.dailyBudgetWei > 0n) {
     errors.push('SPONSOR_MAX_COST_PER_OP_WEI must not exceed SPONSOR_DAILY_BUDGET_WEI');
   }
