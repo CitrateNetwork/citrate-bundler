@@ -46,18 +46,23 @@ function runNode(script: string, args: string[] = []) {
   });
 }
 
-/** A private repo-shaped copy with the image-pin checker and both Dockerfiles. */
-function pinsFixture(mutate: (files: { root: string; gate: string }) => { root: string; gate: string }) {
+type PinFiles = { root: string; gate: string; sponsor: string };
+
+/** A private repo-shaped copy with the image-pin checker and the three Dockerfiles. */
+function pinsFixture(mutate: (files: PinFiles) => PinFiles) {
   const d = freshDir();
   mkdirSync(join(d, 'scripts'));
   mkdirSync(join(d, 'gate'));
+  mkdirSync(join(d, 'sponsor'));
   cpSync(PINS_CHECK, join(d, 'scripts', 'check-image-pins.mjs'));
   const out = mutate({
     root: readFileSync(join(REPO_ROOT, 'Dockerfile'), 'utf8'),
     gate: readFileSync(join(REPO_ROOT, 'gate', 'Dockerfile'), 'utf8'),
+    sponsor: readFileSync(join(REPO_ROOT, 'sponsor', 'Dockerfile'), 'utf8'),
   });
   writeFileSync(join(d, 'Dockerfile'), out.root);
   writeFileSync(join(d, 'gate', 'Dockerfile'), out.gate);
+  writeFileSync(join(d, 'sponsor', 'Dockerfile'), out.sponsor);
   return join(d, 'scripts', 'check-image-pins.mjs');
 }
 
@@ -126,5 +131,25 @@ describe('money-path image build is pinned', () => {
     const r = runNode(script);
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/use `npm ci`/);
+  });
+
+  it('negative control: npm install in the sponsor image is rejected', () => {
+    const script = pinsFixture((f) => ({
+      ...f,
+      sponsor: replaceOnce(f.sponsor, /^RUN npm ci --omit=dev/m, 'RUN npm install --omit=dev'),
+    }));
+    const r = runNode(script);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/sponsor\/Dockerfile: "RUN npm install/);
+  });
+
+  it('negative control: a sponsor image with no lockfile-exact install is rejected', () => {
+    const script = pinsFixture((f) => ({
+      ...f,
+      sponsor: f.sponsor.replace(/^RUN npm ci\b.*$/gm, 'RUN true'),
+    }));
+    const r = runNode(script);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/sponsor\/Dockerfile: no lockfile-exact/);
   });
 });

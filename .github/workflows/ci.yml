@@ -25,3 +25,12 @@ jobs:
       node-version: '20'
       # repo has no `lint` script — skip lint, keep build + test
       lint-script: ''
+
+  # TOK1B paymaster sponsorship service: Node 24 (ML-DSA-65 and the
+  # X25519MLKEM768 TLS group need OpenSSL 3.5).
+  js-sponsor:
+    uses: CitrateNetwork/.github/.github/workflows/reusable-js-ci.yml@5d24169b7acf6533b1eaba2399a25effc6c346d6
+    with:
+      working-directory: sponsor
+      node-version: '24'
+      lint-script: ''
