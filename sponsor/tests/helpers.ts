@@ -123,6 +123,9 @@ export class FakeChain implements ChainReader {
   calls = 0;
   failState = false;
   digestOverride: Hex | null = null;
+  /** Latest block timestamp; null = the sponsor tests' wall clock (2026-12-09T08:00Z). */
+  chainTime: bigint | null = null;
+  failTime = false;
   constructor(key: SponsorKey) {
     this.state = {
       sponsorPkHash: key.publicKeyHash,
@@ -139,6 +142,10 @@ export class FakeChain implements ChainReader {
   }
   async chainId() {
     return CHAIN_ID;
+  }
+  async latestTimestamp() {
+    if (this.failTime) throw new Error('rpc down');
+    return this.chainTime ?? BigInt(Date.UTC(2026, 11, 9, 8, 0, 0) / 1000);
   }
   async getCode(a: Address) {
     return this.code.get(a.toLowerCase()) ?? '0x';
