@@ -6,6 +6,9 @@
 # Routes:
 #   /health    — Caddy-handled trivial liveness ("ok"); no upstream call.
 #   /healthz   — composite health from the gate (upstream bundler + Redis).
+#   /paymaster — TOK1B paymaster sponsorship (ERC-7677 pm_* JSON-RPC) and
+#                /paymaster/healthz, served by the `sponsor` service
+#                (profile "sponsor"; 502 when it is not running).
 #   /          — JSON-RPC proxied through the Citrate GATE (WP-4 slice B:
 #                bk_ API keys, per-IP + per-key rate limits, paymaster
 #                pre-check, structured logs) which forwards to the
@@ -26,6 +29,19 @@
 
     @metrics path /metrics
     respond @metrics "metrics are not public" 403
+
+    # The sponsor service keeps its own per-IP and per-account limits with
+    # exponential lockout; it trusts X-Real-IP only from this proxy.
+    handle_path /paymaster* {
+        reverse_proxy sponsor:3002 {
+            header_up X-Real-IP {remote_host}
+            transport http {
+                read_timeout 30s
+                write_timeout 30s
+                dial_timeout 5s
+            }
+        }
+    }
 
     # Per-IP (60/min anonymous) + per-API-key (600/min) rate limits,
     # bk_ key auth, and the paymaster pre-check live in the gate
