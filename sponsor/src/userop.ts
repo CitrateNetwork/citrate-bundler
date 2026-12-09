@@ -18,6 +18,23 @@ export const MAX_BYTES_FIELD = 16 * 1024;
  * 960 KiB large-input cap (citrate-chain#627). Only admitted for the mint shape (sponsor.ts).
  */
 export const MAX_MINT_CALL_DATA_BYTES = 960 * 1024;
+/** The chain's caps on a handleOps transaction (citrate-chain#627 tx_size). */
+export const MAX_TX_DATA_BYTES = 128 * 1024;
+export const MAX_LARGE_TX_DATA_BYTES = 960 * 1024;
+/** The chain's bounds on a wrapped mint's other parts (#627); initCode applies to every op. */
+export const MAX_INIT_CODE_BYTES = 4 * 1024;
+export const MAX_SIGNATURE_BYTES = 16 * 1024;
+/** Tok1bVerifyingPaymaster paymasterAndData: 20 + 16 + 16 + 6 + 6 + 1952 + 3309. */
+export const TOK1B_PAYMASTER_AND_DATA_BYTES = 5325;
+
+/**
+ * Bytes of the single-op `handleOps([op], beneficiary)` calldata the bundler sends for an op
+ * with these part sizes (selector, head, array, offset, the 9-word tuple head, 4 padded tails).
+ */
+export function wholeOpBytes(p: { initCode: number; callData: number; paymasterAndData: number; signature: number }): number {
+  const padded = (n: number) => 32 + Math.ceil(n / 32) * 32;
+  return 4 + 64 + 32 + 32 + 9 * 32 + padded(p.initCode) + padded(p.callData) + padded(p.paymasterAndData) + padded(p.signature);
+}
 
 export interface RpcUserOp {
   sender: Address;

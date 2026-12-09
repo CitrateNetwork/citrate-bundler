@@ -17,7 +17,7 @@
  *
  * Logs carry the sender, the reason, maxCost and the digest; never key material.
  */
-import { decodeFunctionData, getAddress, hexToBytes, isAddressEqual, type Address, type Hex } from 'viem';
+import { decodeFunctionData, encodeFunctionData, getAddress, hexToBytes, isAddressEqual, type Address, type Hex } from 'viem';
 
 import { checkAccountOrigin, isCloneOf, parseCreationContext } from './account-origin.js';
 import { checkCalls, PQ_ACCOUNT_EXEC_ABI } from './calldata-policy.js';
@@ -36,7 +36,13 @@ import {
 import { type SponsorKey } from './sponsor-key.js';
 import {
   MAX_BYTES_FIELD,
+  MAX_INIT_CODE_BYTES,
+  MAX_LARGE_TX_DATA_BYTES,
   MAX_MINT_CALL_DATA_BYTES,
+  MAX_SIGNATURE_BYTES,
+  MAX_TX_DATA_BYTES,
+  TOK1B_PAYMASTER_AND_DATA_BYTES,
+  wholeOpBytes,
   maxCostWei,
   packUserOp,
   parseRpcUserOp,
@@ -47,6 +53,17 @@ import {
 
 /** MemberSBTv2.mint(address,(bytes,bytes,bytes),address) (citrate-chain#566 MINT ABI V2). */
 export const MINT_V2_SELECTOR = '0x0c8e0e23';
+
+/** True when `callData` decodes as execute/executeBatch AND re-encodes to exactly itself. */
+export function isCanonicalExec(callData: Hex): boolean {
+  try {
+    const d = decodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, data: callData });
+    const again = encodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, functionName: d.functionName, args: d.args } as never);
+    return again.toLowerCase() === callData.toLowerCase();
+  } catch {
+    return false;
+  }
+}
 
 /** True when `callData` is exactly execute(mint, 0, mint(...)) to the configured mint contract. */
 export function isMintCall(callData: Hex, mint: Address | null): boolean {
@@ -147,9 +164,18 @@ export function createSponsor(deps: SponsorDeps) {
 
     // Owner round 8 item 5: callData over the normal field cap only for a STARK mint,
     // execute(SPONSOR_MINT_CONTRACT, 0, mint(...)); the allow rules still decide below.
-    if ((op.callData.length - 2) / 2 > MAX_BYTES_FIELD && !isMintCall(op.callData, config.mintContract)) {
-      refuse('call_data_too_large', op.sender);
-    }
+    const callBytes = (op.callData.length - 2) / 2;
+    const mint = isMintCall(op.callData, config.mintContract);
+    if (callBytes > MAX_BYTES_FIELD && !mint) refuse('call_data_too_large', op.sender);
+    // REVIEWER-C2 on #19: the chain judges exact bytes, viem's decoder is lenient (trailing
+    // bytes, skewed offsets); only callData that re-encodes to itself is sponsored.
+    if (op.callData !== '0x' && !isCanonicalExec(op.callData)) refuse('call_data_not_canonical', op.sender);
+    const initBytes = op.factory ? 20 + (op.factoryData.length - 2) / 2 : 0;
+    if (initBytes > MAX_INIT_CODE_BYTES) refuse('init_code_too_large', op.sender);
+    // The whole op as the chain will see it: the bundler sends a large op alone, with our
+    // paymaster data and at most the bounded signature.
+    const whole = wholeOpBytes({ initCode: initBytes, callData: callBytes, paymasterAndData: TOK1B_PAYMASTER_AND_DATA_BYTES, signature: MAX_SIGNATURE_BYTES });
+    if (whole > MAX_LARGE_TX_DATA_BYTES || (whole > MAX_TX_DATA_BYTES && !mint)) refuse('op_over_chain_size_cap', op.sender);
 
     let state: PaymasterState;
     try {

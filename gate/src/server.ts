@@ -23,6 +23,7 @@ import { createGateMetrics, type Metrics } from './metrics.js';
 import { AlertWatcher } from './alerts.js';
 import { isTrustedProxy } from './netmatch.js';
 import { log } from './log.js';
+import { opSizeVerdict, type OpLike } from './op-size.js';
 
 /**
  * BUN-B-012: the gate proxies *any* JSON-RPC method to the upstream bundler,
@@ -308,6 +309,19 @@ export function createGateHandler(deps: GateDeps) {
         metrics.inc('bundler_gate_rate_limited_total', { bucket: 'key' });
         log('warn', 'rate limited', { ip, method, bucket: 'key', used: keyLimit.used });
         rpcError(res, id, -32005, 'rate limit exceeded (per-key)');
+        return;
+      }
+    }
+
+    // ── Chain size rule (REVIEWER-C2 on #19; citrate-chain#627) ────
+    // Every op, self-paid or sponsored, must fit the chain's rule as the single-op bundle
+    // the bundler will send; otherwise the chain refuses the bundle.
+    if (method === 'eth_sendUserOperation' || method === 'eth_estimateUserOperationGas') {
+      const v = opSizeVerdict((rpc.params?.[0] ?? {}) as OpLike, config.mintContract ?? null);
+      if (!v.ok) {
+        metrics.inc('bundler_gate_requests_total', { method, outcome: 'rejected' });
+        log('warn', 'op size reject', { ip, bytes: v.bytes, reason: v.reason });
+        rpcError(res, id, -32602, `op size: ${v.reason ?? 'refused'}`);
         return;
       }
     }

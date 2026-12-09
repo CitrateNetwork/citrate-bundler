@@ -215,7 +215,13 @@ R3 gate satisfied: metrics + alerts exist BEFORE any RP integrates.
 16 KiB (up to 960 KiB, the chain's large-input cap, citrate-chain#627), and the
 `membership-mint` allow rule must still admit it. The sponsor and the gate read bodies up to
 3 MiB only for the UserOp methods; the vendored bundler's body limit is patched to 3 MB
-(`patches/bundler-body-limit.patch`) and `maxBundleGas` is 25M. The per-op cost cap
+(`patches/bundler-body-limit.patch`) and `maxBundleGas` is 25M. The bundler sends a large (mint) op ALONE and
+caps multi-op bundles at 120 KiB (`patches/bundler-single-large-op.patch`); a single-op
+bundle the chain refuses is dropped from the mempool instead of retried forever. The gate
+sizes every op (self-paid too) as its single-op `handleOps` against the chain rule
+(`GATE_MINT_CONTRACT` = the MemberSBTv2; vectors shared with citrate-chain
+`core/consensus/tests/vectors/wrapped_mint_v1.json`); the sponsor only signs canonical
+callData, initCode <= 4 KiB, and whole ops within the chain caps. The per-op cost cap
 (`SPONSOR_MAX_COST_PER_OP_WEI` and the on-chain `maxCostPerOp`) must cover a mint op
 (~15-20M gas, measured on the devnet rehearsal).
 

@@ -66,6 +66,15 @@ RUN git apply --check /tmp/bundler-body-limit.patch \
  && git apply /tmp/bundler-body-limit.patch \
  && grep -q "bodyParser.json({ limit: '3mb' })" packages/bundler/src/BundlerServer.ts \
  && rm /tmp/bundler-body-limit.patch
+# Single large op per bundle (REVIEWER-C2 on #19, citrate-chain#627): a handleOps tx over
+# 128 KiB is valid only with ONE op (a membership mint), so the bundler sends large ops alone,
+# caps multi-op bundles at 120 KiB, and drops a single-op bundle the chain refuses instead of
+# retrying it forever (which would stall every op behind it).
+COPY patches/bundler-single-large-op.patch /tmp/bundler-single-large-op.patch
+RUN git apply --check /tmp/bundler-single-large-op.patch \
+ && git apply /tmp/bundler-single-large-op.patch \
+ && grep -q "CITRATE_MAX_BUNDLE_DATA" packages/bundler/src/modules/BundleManager.ts \
+ && rm /tmp/bundler-single-large-op.patch
 # Upstream uses bash in its prepack/postpack scripts; alpine ships sh-only.
 RUN apk add --no-cache bash
 # Yarn is the upstream's package manager.
