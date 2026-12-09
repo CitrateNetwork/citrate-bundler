@@ -7,6 +7,10 @@
  *   SPONSOR_IT_RPC, SPONSOR_IT_CHAIN_ID, SPONSOR_IT_ENTRY_POINT, SPONSOR_IT_FACTORY, SPONSOR_IT_IMPL,
  *   SPONSOR_IT_PAYMASTER, SPONSOR_IT_SEED_FILE
  *
+ * SPONSOR_IT_PRECOMPILE=absent runs the same flow on a chain WITHOUT 0x0123 (anvil with the real
+ * contract bytecode): the digest cross-check and signing still pass, and the paymaster must then
+ * fail closed (sigFailed = 1 even for the valid signature).
+ *
  * What it proves with the real contracts and the real 0x0123 precompile:
  *  1. the service's local digest equals the deployed paymaster's sponsorDigest(op) (checked inside
  *     sponsor.sign), and the service signs;
@@ -118,6 +122,11 @@ describe.skipIf(!run)('devnet: the deployed Tok1bVerifyingPaymaster accepts what
       return vd;
     };
     const vd = await validate(op);
+    if (env.SPONSOR_IT_PRECOMPILE === 'absent') {
+      // No ML-DSA precompile: the paymaster refuses even a valid sponsorship (fail closed).
+      expect(vd & 1n).toBe(1n);
+      return;
+    }
     expect(vd & ((1n << 160n) - 1n)).toBe(0n);
     expect(vd >> 160n & ((1n << 48n) - 1n)).toBe(hexToBigInt(slice(res.paymasterData, 0, 6)));
 
