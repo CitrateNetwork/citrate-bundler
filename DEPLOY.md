@@ -255,17 +255,24 @@ curl -s https://bundler.citrate.ai/paymaster/healthz   # "status":"ok","keyMatch
 ### FL coordinator sponsorship rules (owner round 8 item 4, CUTOVER G-16)
 
 The FL coordinator's chain writes leave as UserOps from two block-0 PQAccounts
-(`citrate-fl-pq-send`, citrate-compute-pool). Add two sender-scoped rules to
+(`citrate-fl-pq-send`, citrate-compute-pool). Add three sender-scoped rules to
 `SPONSOR_ALLOW_RULES` (addresses from the book; selectors from `cast sig`):
 
 ```json
 { "name": "fl-commit", "target": "<book FederatedRoundLedger>",
   "selectors": ["<registerCluster>", "<commitRound>"], "senders": ["<role:FLCommitter>"] },
-{ "name": "fl-payout", "target": "<book WorkMarket>",
-  "selectors": ["<postPayout>", "<claimBond>", "<withdraw>"], "senders": ["<role:FLCoordinator>"],
-  "maxValueWei": "<largest coordinator bond the soak allows>" }
+{ "name": "fl-post-payout", "target": "<book WorkMarket>",
+  "selectors": ["<postPayout>"], "senders": ["<role:FLCoordinator>"],
+  "maxValueWei": "<the largest coordinator bond the soak's offers set>" },
+{ "name": "fl-coordinator-claims", "target": "<book WorkMarket>",
+  "selectors": ["<claimBond>", "<withdraw>"], "senders": ["<role:FLCoordinator>"] }
 ```
 
-`maxValueWei` lets that one rule carry value (postPayout's coordinator bond, paid from the
-coordinator account's own balance; the paymaster pays gas only). It is refused without
-`senders`; every other contract call still carries 0.
+- Only `fl-post-payout` carries value (the offer's coordinator bond, paid from the coordinator
+  account's own balance; the paymaster pays gas only). `claimBond` / `withdraw` carry none.
+- `maxValueWei` bounds the **total** value of that rule's calls in one op: a batched op cannot
+  move more than one cap (`tests/fl-rules.test.ts`). It is refused without `senders`; every other
+  contract call still carries 0.
+- Funding (aligned with citrate-pqc#31): both FL accounts are **unfunded at genesis**. Any bond the
+  coordinator posts during the soak comes from Treasury by a governance vote; until then
+  `fl-post-payout` has nothing to move and the sponsored path covers the zero-value calls.

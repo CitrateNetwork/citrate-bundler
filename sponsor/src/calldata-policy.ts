@@ -13,9 +13,10 @@
  * account can make succeed (mintByAttestor authorises msg.sender) is never sponsored for
  * anyone else, whose op would revert in execution and still burn sponsored gas.
  *
- * `maxValueWei` (optional, decimal wei > 0, only together with `senders`): a call matching the
- * rule may carry value up to the cap, paid from the account's own balance (the paymaster pays gas
- * only). G-16: role:FLCoordinator's WorkMarket.postPayout carries the offer's coordinator bond.
+ * `maxValueWei` (optional, decimal wei > 0, only together with `senders`): the calls matching the
+ * rule may carry value, AT MOST maxValueWei IN TOTAL per op (a batch cannot multiply the cap),
+ * paid from the account's own balance (the paymaster pays gas only). G-16: role:FLCoordinator's
+ * WorkMarket.postPayout carries the offer's coordinator bond.
  *   { "name": "fl-payout", "target": "0x<WorkMarket>", "selectors": [postPayout, claimBond, withdraw],
  *     "senders": ["0x<role:FLCoordinator>"], "maxValueWei": "<bond cap>" }
  *
@@ -181,10 +182,16 @@ export async function checkCalls(
 ): Promise<CallRefusal | null> {
   const calls = decodeCalls(callData, deploying);
   if (typeof calls === 'string') return calls;
+  // A rule's maxValueWei bounds the SUM of value its calls move in this op, so a batch of
+  // capped calls can never move more than one cap (review note on #20).
+  const spent = new Map<AllowRule, bigint>();
   for (const call of calls) {
     const rule = rules.find((r) => ruleMatches(r, call, sender));
-    if (call.data !== '0x' && call.value !== 0n && !(rule?.maxValueWei !== undefined && call.value <= rule.maxValueWei)) {
-      return 'value_on_contract_call';
+    if (call.data !== '0x' && call.value !== 0n) {
+      if (rule?.maxValueWei === undefined) return 'value_on_contract_call';
+      const total = (spent.get(rule) ?? 0n) + call.value;
+      if (total > rule.maxValueWei) return 'value_on_contract_call';
+      spent.set(rule, total);
     }
     if (!rule) return 'call_not_allowed';
     if (rule.nativeTransfer && (isAddressEqual(call.dest, sender) || !(await isPqAccount(call.dest)))) {
