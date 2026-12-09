@@ -106,6 +106,9 @@ export async function precheckUserOp(
   if (!op.sender) {
     return { ok: false, reason: 'userOp.sender missing' };
   }
+  if (cfg.kind === 'tok1b-verifying') {
+    return precheckTok1b(cfg, op);
+  }
   // BUN-B-006: validate the whole field is 0x-prefixed hex with at least one
   // byte BEFORE parsing the category — `parseInt('0z', 16)` silently yields 0,
   // so a malformed category byte would otherwise pass the `category > 2` guard.
