@@ -1,0 +1,28 @@
+{
+  "name": "citrate-paymaster-sponsor",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "description": "Sponsorship signer for the TOK1B block-0 Tok1bVerifyingPaymaster: approves policy-checked UserOps of block-0-factory PQAccounts with the ML-DSA-65 sponsor key (ERC-7677 pm_* methods)",
+  "type": "module",
+  "main": "dist/main.js",
+  "engines": {
+    "node": ">=24.7.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/main.js",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.test.json"
+  },
+  "dependencies": {
+    "ioredis": "5.4.1",
+    "viem": "2.58.10"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "ioredis-mock": "^8.9.0",
+    "typescript": "^5.5.0",
+    "vitest": "^4.1.12"
+  }
+}
