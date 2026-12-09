@@ -13,6 +13,11 @@ import { concat, getAddress, isAddress, pad, toHex, type Address, type Hex } fro
 
 /** Largest initCode/callData the service will look at (a Config V2 initCode is far smaller). */
 export const MAX_BYTES_FIELD = 16 * 1024;
+/**
+ * Largest callData of a STARK membership mint op (owner round 8 item 5): the chain's
+ * 960 KiB large-input cap (citrate-chain#627). Only admitted for the mint shape (sponsor.ts).
+ */
+export const MAX_MINT_CALL_DATA_BYTES = 960 * 1024;
 
 export interface RpcUserOp {
   sender: Address;
@@ -58,12 +63,14 @@ function quantity(v: unknown, name: string, max: bigint): bigint {
   return n;
 }
 
-function bytes(v: unknown, name: string): Hex {
+function bytes(v: unknown, name: string, max = MAX_BYTES_FIELD): Hex {
   if (v === undefined || v === null) return '0x';
-  if (typeof v !== 'string' || !/^0x([0-9a-fA-F]{2})*$/.test(v)) {
+  if (typeof v !== 'string') throw new UserOpError(`${name} must be 0x-prefixed even-length hex`);
+  // Size before the regex: never run a pattern over an over-long string.
+  if ((v.length - 2) / 2 > max) throw new UserOpError(`${name} is too large`);
+  if (!/^0x([0-9a-fA-F]{2})*$/.test(v)) {
     throw new UserOpError(`${name} must be 0x-prefixed even-length hex`);
   }
-  if ((v.length - 2) / 2 > MAX_BYTES_FIELD) throw new UserOpError(`${name} is too large`);
   return v.toLowerCase() as Hex;
 }
 
@@ -75,7 +82,7 @@ function address(v: unknown, name: string): Address {
 }
 
 /** Parse the unpacked v0.7 RPC form. Paymaster fields and the signature are ignored (we set them). */
-export function parseRpcUserOp(raw: unknown): RpcUserOp {
+export function parseRpcUserOp(raw: unknown, opts: { maxCallData?: number } = {}): RpcUserOp {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new UserOpError('userOp must be an object');
   }
@@ -93,7 +100,7 @@ export function parseRpcUserOp(raw: unknown): RpcUserOp {
     nonce: quantity(o.nonce, 'nonce', U256),
     factory,
     factoryData,
-    callData: bytes(o.callData, 'callData'),
+    callData: bytes(o.callData, 'callData', opts.maxCallData ?? MAX_BYTES_FIELD),
     callGasLimit: quantity(o.callGasLimit, 'callGasLimit', U128),
     verificationGasLimit: quantity(o.verificationGasLimit, 'verificationGasLimit', U128),
     preVerificationGas: quantity(o.preVerificationGas, 'preVerificationGas', U256),

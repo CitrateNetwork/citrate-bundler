@@ -17,10 +17,10 @@
  *
  * Logs carry the sender, the reason, maxCost and the digest; never key material.
  */
-import { getAddress, hexToBytes, isAddressEqual, type Address, type Hex } from 'viem';
+import { decodeFunctionData, getAddress, hexToBytes, isAddressEqual, type Address, type Hex } from 'viem';
 
 import { checkAccountOrigin, isCloneOf, parseCreationContext } from './account-origin.js';
-import { checkCalls } from './calldata-policy.js';
+import { checkCalls, PQ_ACCOUNT_EXEC_ABI } from './calldata-policy.js';
 import { type ChainReader, type PaymasterState } from './chain.js';
 import { type SponsorConfig } from './config.js';
 import { hitRate, reserveBudget, type LimitsRedis } from './limits.js';
@@ -34,7 +34,32 @@ import {
   validityWindow,
 } from './paymaster.js';
 import { type SponsorKey } from './sponsor-key.js';
-import { maxCostWei, packUserOp, parseRpcUserOp, paymasterHead, UserOpError, type RpcUserOp } from './userop.js';
+import {
+  MAX_BYTES_FIELD,
+  MAX_MINT_CALL_DATA_BYTES,
+  maxCostWei,
+  packUserOp,
+  parseRpcUserOp,
+  paymasterHead,
+  UserOpError,
+  type RpcUserOp,
+} from './userop.js';
+
+/** MemberSBTv2.mint(address,(bytes,bytes,bytes),address) (citrate-chain#566 MINT ABI V2). */
+export const MINT_V2_SELECTOR = '0x0c8e0e23';
+
+/** True when `callData` is exactly execute(mint, 0, mint(...)) to the configured mint contract. */
+export function isMintCall(callData: Hex, mint: Address | null): boolean {
+  if (!mint) return false;
+  try {
+    const d = decodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, data: callData });
+    if (d.functionName !== 'execute') return false;
+    const [dest, value, data] = d.args;
+    return isAddressEqual(dest, mint) && value === 0n && data.slice(0, 10).toLowerCase() === MINT_V2_SELECTOR;
+  } catch {
+    return false;
+  }
+}
 
 export const ERR_INVALID_PARAMS = -32602;
 export const ERR_REFUSED = -32001;
@@ -114,10 +139,16 @@ export function createSponsor(deps: SponsorDeps) {
     }
     let op: RpcUserOp;
     try {
-      op = parseRpcUserOp(rawOp);
+      op = parseRpcUserOp(rawOp, { maxCallData: MAX_MINT_CALL_DATA_BYTES });
     } catch (e) {
       if (e instanceof UserOpError) throw new SponsorError(ERR_INVALID_PARAMS, e.message);
       throw e;
+    }
+
+    // Owner round 8 item 5: callData over the normal field cap only for a STARK mint,
+    // execute(SPONSOR_MINT_CONTRACT, 0, mint(...)); the allow rules still decide below.
+    if ((op.callData.length - 2) / 2 > MAX_BYTES_FIELD && !isMintCall(op.callData, config.mintContract)) {
+      refuse('call_data_too_large', op.sender);
     }
 
     let state: PaymasterState;

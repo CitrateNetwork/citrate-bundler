@@ -55,6 +55,8 @@ export interface SponsorConfig {
   backoffBaseSec: number;
   backoffMaxSec: number;
   stateCacheMs: number;
+  /** MemberSBTv2 (SPONSOR_MINT_CONTRACT): the only target whose mint callData may exceed 16 KiB. */
+  mintContract: Address | null;
   /** Set only with SPONSOR_ATTESTOR_ACCOUNT; its own limit and cap, everyone else the global ones. */
   attestor: AttestorProfile | null;
 }
@@ -150,6 +152,7 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
     backoffMaxSec: int('SPONSOR_BACKOFF_MAX_SEC', 86_400, 1, 7 * 86_400),
     stateCacheMs: int('SPONSOR_STATE_CACHE_MS', 15_000, 0, 300_000),
     attestor: null,
+    mintContract: (env.SPONSOR_MINT_CONTRACT ?? '').trim() ? addr('SPONSOR_MINT_CONTRACT') : null,
   };
   const attRaw = (env.SPONSOR_ATTESTOR_ACCOUNT ?? '').trim();
   if (attRaw) {

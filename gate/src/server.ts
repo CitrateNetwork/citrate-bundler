@@ -61,7 +61,14 @@ export interface GateDeps {
   metrics: Metrics;
 }
 
-const MAX_BODY_BYTES = 256 * 1024;
+export const MAX_BODY_BYTES = 256 * 1024;
+/**
+ * Owner round 8 item 5: a member's STARK mint UserOp is ~1.3 MB of JSON. Bodies over
+ * MAX_BODY_BYTES are read up to this size and forwarded only for the two methods that carry
+ * a UserOp; every other method keeps MAX_BODY_BYTES.
+ */
+export const MAX_LARGE_BODY_BYTES = 3 * 1024 * 1024;
+const LARGE_BODY_METHODS = new Set(['eth_sendUserOperation', 'eth_estimateUserOperationGas']);
 
 async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
@@ -69,7 +76,7 @@ async function readBody(req: IncomingMessage): Promise<string> {
   for await (const chunk of req) {
     const buf = chunk as Buffer;
     size += buf.length;
-    if (size > MAX_BODY_BYTES) throw new Error('payload too large');
+    if (size > MAX_LARGE_BODY_BYTES) throw new Error('payload too large');
     chunks.push(buf);
   }
   return Buffer.concat(chunks).toString('utf8');
@@ -211,11 +218,17 @@ export function createGateHandler(deps: GateDeps) {
       rpcError(res, null, -32600, 'payload too large');
       return;
     }
+    const large = Buffer.byteLength(raw) > MAX_BODY_BYTES;
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      rpcError(res, null, -32700, 'parse error');
+      if (large) rpcError(res, null, -32600, 'payload too large');
+      else rpcError(res, null, -32700, 'parse error');
+      return;
+    }
+    if (large && (Array.isArray(parsed) || !LARGE_BODY_METHODS.has(String((parsed as JsonRpcRequest)?.method)))) {
+      rpcError(res, null, -32600, 'payload too large');
       return;
     }
     // ── Batch guard (BUN-B-002) ────────────────────────────────────

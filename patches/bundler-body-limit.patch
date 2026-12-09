@@ -1,0 +1,15 @@
+diff --git a/packages/bundler/src/BundlerServer.ts b/packages/bundler/src/BundlerServer.ts
+index 8daa081..5262fa7 100644
+--- a/packages/bundler/src/BundlerServer.ts
++++ b/packages/bundler/src/BundlerServer.ts
+@@ -36,7 +36,9 @@ export class BundlerServer {
+   ) {
+     this.app = express()
+     this.app.use(cors())
+-    this.app.use(bodyParser.json())
++    // Citrate (owner round 8 item 5): a STARK membership mint UserOp is ~1.3 MB of JSON.
++    // The gate (gate/src/server.ts) admits large bodies only for the UserOp methods.
++    this.app.use(bodyParser.json({ limit: '3mb' }))
+ 
+     this.app.get('/', this.intro.bind(this))
+     this.app.post('/', this.intro.bind(this))

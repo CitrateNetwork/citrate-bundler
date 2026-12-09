@@ -111,6 +111,8 @@ services:
       SPONSOR_DEPOSIT_FLOOR_WEI: ${SPONSOR_DEPOSIT_FLOOR_WEI}
       SPONSOR_MAX_COST_PER_OP_WEI: ${SPONSOR_MAX_COST_PER_OP_WEI}
       # Soak AttestorRegistry fallback (citrate-identity#87): the attestor PQAccount's profile.
+      # The MemberSBTv2 (book): the only target whose STARK mint callData may exceed 16 KiB.
+      SPONSOR_MINT_CONTRACT: ${SPONSOR_MINT_CONTRACT:-}
       SPONSOR_ATTESTOR_ACCOUNT: ${SPONSOR_ATTESTOR_ACCOUNT:-}
       SPONSOR_ATTESTOR_LIMIT_PER_HOUR: ${SPONSOR_ATTESTOR_LIMIT_PER_HOUR:-}
       SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI: ${SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI:-}

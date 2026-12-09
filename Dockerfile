@@ -58,6 +58,14 @@ RUN git apply --check /tmp/erc7562-citrate-precompiles.patch \
  && git apply /tmp/erc7562-citrate-precompiles.patch \
  && grep -q "addressInt === 0x0123" packages/validation-manager/src/BundlerCollectorTracer.ts \
  && rm /tmp/erc7562-citrate-precompiles.patch
+# Body limit (owner round 8 item 5): upstream's bodyParser.json() keeps the 100 KB default,
+# which refuses a STARK membership mint UserOp (~1.3 MB of JSON). The gate admits large
+# bodies only for eth_sendUserOperation / eth_estimateUserOperationGas.
+COPY patches/bundler-body-limit.patch /tmp/bundler-body-limit.patch
+RUN git apply --check /tmp/bundler-body-limit.patch \
+ && git apply /tmp/bundler-body-limit.patch \
+ && grep -q "bodyParser.json({ limit: '3mb' })" packages/bundler/src/BundlerServer.ts \
+ && rm /tmp/bundler-body-limit.patch
 # Upstream uses bash in its prepack/postpack scripts; alpine ships sh-only.
 RUN apk add --no-cache bash
 # Yarn is the upstream's package manager.
