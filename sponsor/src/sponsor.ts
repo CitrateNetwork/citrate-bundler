@@ -156,8 +156,19 @@ export function createSponsor(deps: SponsorDeps) {
     return { op, maxCost };
   }
 
-  function window(): Hex {
-    const t = BigInt(Math.floor(now() / 1000));
+  /**
+   * validUntil / validAfter are checked against block.timestamp, so the window is built from the
+   * chain's latest block time, never the host clock (a chain whose time differs from the host's
+   * would otherwise reject every sponsorship with AA32).
+   */
+  async function window(): Promise<Hex> {
+    let t: bigint;
+    try {
+      t = await chain.latestTimestamp();
+    } catch {
+      log('error', 'sponsor.chain_unavailable', {});
+      throw new SponsorError(ERR_REFUSED, 'chain_unavailable');
+    }
     const after = t > 60n ? t - 60n : 0n;
     return validityWindow(t + BigInt(config.validitySec), after);
   }
@@ -175,7 +186,7 @@ export function createSponsor(deps: SponsorDeps) {
   /** ERC-7677 stub: the real layout and length with a zero signature, for gas estimation. */
   async function stub(params: unknown, clientIp: string): Promise<PaymasterResult> {
     await precheck(params, clientIp);
-    return result(paymasterData(window(), key.publicKey, new Uint8Array(MLDSA65_SIG_BYTES)), false);
+    return result(paymasterData(await window(), key.publicKey, new Uint8Array(MLDSA65_SIG_BYTES)), false);
   }
 
   async function sign(params: unknown, clientIp: string): Promise<PaymasterResult> {
@@ -199,7 +210,7 @@ export function createSponsor(deps: SponsorDeps) {
     const budget = await reserveBudget(redis, maxCost, config.dailyBudgetWei, now());
     if (!budget.ok) refuse(budget.reason, op.sender);
     try {
-      const win = window();
+      const win = await window();
       const prefix = signedPrefix(paymasterHead(config.paymaster, config.pmVerificationGas, config.pmPostOpGas), win);
       const placeholder = `${prefix}${'00'.repeat(MLDSA65_PK_BYTES + MLDSA65_SIG_BYTES)}` as Hex;
       const packed = packUserOp(op, placeholder);

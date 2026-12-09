@@ -163,6 +163,8 @@ export interface PaymasterState {
 
 export interface ChainReader {
   chainId(): Promise<bigint>;
+  /** The latest block's timestamp (what the paymaster's validUntil / validAfter are checked against). */
+  latestTimestamp(): Promise<bigint>;
   getCode(address: Address): Promise<Hex>;
   paymasterState(): Promise<PaymasterState>;
   factoryImplementation(): Promise<Address>;
@@ -186,6 +188,13 @@ export function createChainReader(
       const v = await rpc('eth_chainId', []);
       if (typeof v !== 'string') throw new RpcError('eth_chainId returned no quantity');
       return BigInt(v);
+    },
+    async latestTimestamp() {
+      const b = (await rpc('eth_getBlockByNumber', ['latest', false])) as { timestamp?: unknown } | null;
+      if (!b || typeof b.timestamp !== 'string' || !/^0x[0-9a-fA-F]{1,16}$/.test(b.timestamp)) {
+        throw new RpcError('eth_getBlockByNumber returned no timestamp');
+      }
+      return BigInt(b.timestamp);
     },
     async getCode(address) {
       const v = await rpc('eth_getCode', [address, 'latest']);
