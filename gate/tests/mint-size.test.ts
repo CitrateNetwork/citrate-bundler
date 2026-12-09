@@ -45,6 +45,7 @@ beforeAll(async () => {
     operatorBalanceAlertWei: 0n,
     trustedProxies: [],
     selfServeKeys: false,
+    mintContract: MINT,
   } as unknown as GateConfig;
   const handler = createGateHandler({ config, redis: new RedisMock() as never, metrics: createGateMetrics() });
   gate = createServer((req, res) => void handler(req, res));
@@ -56,10 +57,17 @@ afterAll(async () => {
   for (const s of [gate, upstream]) await new Promise<void>((r) => s.close(() => r()));
 });
 
+const MINT = '0x' + '5b'.repeat(20);
+const w = (n: number) => n.toString(16).padStart(64, '0');
+/** execute(MINT, 0, mint(...)) with an n-byte proof stand-in: the chain's wrapped-mint shape. */
+const mintCall = (n: number) => {
+  const inner = '0c8e0e23' + 'ab'.repeat(n);
+  return `0xb61d27f6${MINT.slice(2).padStart(64, '0')}${w(0)}${w(0x60)}${w(inner.length / 2)}${inner}${'0'.repeat((64 - (inner.length % 64)) % 64)}`;
+};
 const op = (callDataBytes: number) => ({
   sender: '0x' + '11'.repeat(20),
   nonce: '0x1',
-  callData: '0x' + 'ab'.repeat(callDataBytes),
+  callData: mintCall(callDataBytes),
   callGasLimit: '0x1',
   verificationGasLimit: '0x1',
   preVerificationGas: '0x1',
@@ -89,6 +97,12 @@ describe('large bodies only for UserOp methods', () => {
       expect(r.error, m).toBeUndefined();
     }
     expect(seen.filter((s) => s.startsWith('eth_sendUserOperation')).length).toBe(1);
+  });
+
+  it('refuses a large op that is not the wrapped-mint shape, even self-paid (the chain would refuse its bundle)', async () => {
+    const r = await post('eth_sendUserOperation', [{ ...op(10), callData: '0x' + 'ab'.repeat(300_000) }, '0x4a86659bdab24dc444c72fbbad4cd83491820e40']);
+    expect(r.error?.code).toBe(-32602);
+    expect(r.error?.message).toMatch(/size/);
   });
 
   it('refuses a large body for any other method, and anything over 3 MiB', async () => {

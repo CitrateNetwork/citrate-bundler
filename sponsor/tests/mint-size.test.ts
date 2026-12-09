@@ -13,7 +13,7 @@ import { PQ_ACCOUNT_EXEC_ABI } from '../src/calldata-policy.js';
 import { loadConfig } from '../src/config.js';
 import { createLogger } from '../src/log.js';
 import { createSponsor, SponsorError } from '../src/sponsor.js';
-import { MAX_BYTES_FIELD, MAX_MINT_CALL_DATA_BYTES, parseRpcUserOp } from '../src/userop.js';
+import { MAX_BYTES_FIELD, MAX_INIT_CODE_BYTES, MAX_MINT_CALL_DATA_BYTES, MAX_SIGNATURE_BYTES, parseRpcUserOp, wholeOpBytes } from '../src/userop.js';
 import { MAX_LARGE_BODY_BYTES } from '../src/server.js';
 import { baseEnv, CHAIN_ID, creation, ENTRY_POINT, FakeChain, MEMBER_SBT, MINT_SELECTOR, memRedis, rpcOp, testKey } from './helpers.js';
 
@@ -78,3 +78,30 @@ describe('mint-sized callData', () => {
     expect(await outcome(s.sponsor.sign([s.op(call(MEMBER_SBT, MINT_SELECTOR)), ENTRY_POINT, CID, s.ctx], 'ip'))).toBe('ok');
   });
 });
+
+describe('whole-op shape (REVIEWER-C2 item 3)', () => {
+  it('refuses callData that only decodes leniently (trailing bytes or a skewed offset)', async () => {
+    const { sponsor, op, ctx } = setup();
+    const good = call(MEMBER_SBT, MINT_SELECTOR);
+    expect(await outcome(sponsor.sign([op(`${good}${'00'.repeat(32)}` as Hex), ENTRY_POINT, CID, ctx], 'ip'))).toBe('call_data_not_canonical');
+    const skew = (good.slice(0, 2 + 8 + 64 * 2) + (0x80).toString(16).padStart(64, '0') + good.slice(2 + 8 + 64 * 3)) as Hex;
+    expect(await outcome(sponsor.sign([op(skew), ENTRY_POINT, CID, ctx], 'ip'))).not.toBe('ok');
+    const bigMint = call(MEMBER_SBT, proofSized(622_038));
+    expect(await outcome(sponsor.sign([op(`${bigMint}${'00'.repeat(64)}` as Hex), ENTRY_POINT, CID, ctx], 'ip'))).toBe('call_data_not_canonical');
+  });
+
+  it('caps initCode at the chain bound and counts the whole op against the chain caps', async () => {
+    expect(MAX_INIT_CODE_BYTES).toBe(4 * 1024);
+    const c = creation(5);
+    const { sponsor } = setup();
+    const factoryData = (encodeCreateAccount(c) + '00'.repeat(4200)) as Hex;
+    const r = await outcome(sponsor.sign([rpcOp({ sender: '0x' + '12'.repeat(20), factoryData }), ENTRY_POINT, CID], 'ip'));
+    expect(r).toMatch(/init_code_too_large|invalid|too large/);
+    // a mint whose WHOLE op (with the paymaster data and the largest signature) is over the
+    // chain's 960 KiB cap is refused even though its callData alone is under it
+    expect(wholeOpBytes({ initCode: 0, callData: 950 * 1024, paymasterAndData: 5325, signature: MAX_SIGNATURE_BYTES })).toBeGreaterThan(960 * 1024);
+    const s2 = setup();
+    expect(await outcome(s2.sponsor.sign([s2.op(call(MEMBER_SBT, proofSized(950 * 1024))), ENTRY_POINT, CID, s2.ctx], 'ip'))).toBe('op_over_chain_size_cap');
+  });
+});
+
