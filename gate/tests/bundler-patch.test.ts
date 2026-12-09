@@ -20,11 +20,41 @@ function opBytes(): (op: Record<string, string | undefined>) => number {
     .slice(start, added.indexOf('\n}', start) + 2)
     .replace('export ', '')
     .replace(/\(op: UserOperation\): number/, '(op)')
-    .replace(/\(h: string \| undefined\): number/, '(h)')
+    .replace(/\(b: BytesLike \| undefined\): number/, '(b)')
     .replace(/\(n: number\): number/, '(n)');
+  // The upstream uses ethers v5 utils.arrayify for BytesLike fields; a hex-string stand-in here.
+  const citrateUtils = { arrayify: (h: string) => Uint8Array.from(Buffer.from(h.slice(2), 'hex')) };
   // eslint-disable-next-line @typescript-eslint/no-implied-eval
-  return new Function(`${src}\nreturn citrateOpBytes`)() as (op: Record<string, string | undefined>) => number;
+  return new Function('citrateUtils', `${src}\nreturn citrateOpBytes`)(citrateUtils) as (op: Record<string, string | undefined>) => number;
 }
+
+/** citrateShouldDrop from the patch, with a fresh failure map per call. */
+function shouldDrop(): (op: Record<string, string>, e: unknown) => boolean {
+  const start = added.indexOf('export const CITRATE_MAX_SEND_FAILURES');
+  const end = added.indexOf('\n}', added.indexOf('export function citrateShouldDrop')) + 2;
+  const src = added
+    .slice(start, end)
+    .replace(/export /g, '')
+    .replace(/new Map<string, number>\(\)/, 'new Map()')
+    .replace(/\(op: UserOperation\): string/, '(op)')
+    .replace(/\(op: UserOperation, e: any\): boolean/, '(op, e)')
+    .replace(/const msg: string =/, 'const msg =');
+  const BigNumber = { from: (n: string) => ({ toHexString: () => '0x' + BigInt(n).toString(16) }) };
+  // eslint-disable-next-line @typescript-eslint/no-implied-eval
+  return new Function('BigNumber', `${src}\nreturn citrateShouldDrop`)(BigNumber) as (op: Record<string, string>, e: unknown) => boolean;
+}
+
+describe('dropping a refused single-op bundle (item 5, non-blocking 3)', () => {
+  it('drops at once on the chain size refusal, else only after 3 consecutive failures', () => {
+    const drop = shouldDrop();
+    const op = { sender: '0xAbC', nonce: '0x1' };
+    expect(drop(op, new Error('transaction data is 700000 bytes; the maximum is 131072'))).toBe(true);
+    expect(drop(op, new Error('ECONNRESET'))).toBe(false);
+    expect(drop(op, new Error('nonce too low'))).toBe(false);
+    expect(drop(op, new Error('timeout'))).toBe(true);
+    expect(drop({ sender: '0xdef', nonce: '0x1' }, { error: { message: 'tx #0 (0x..): data is 700000 bytes; its cap is 131072' } })).toBe(true);
+  });
+});
 
 describe('bundler single-large-op patch', () => {
   it('is applied and pinned by the Dockerfile', () => {
@@ -39,8 +69,10 @@ describe('bundler single-large-op patch', () => {
     expect(added).toContain('if (!big && bundleBytes + opBytes > CITRATE_MAX_BUNDLE_DATA) continue');
     expect(added).toContain('if (big) break');
     expect(added).toMatch(/a.big \? -1 : 1/); // large ops sort first
-    expect(added).toContain('if (userOps.length === 1) {');
+    expect(added).toContain('if (userOps.length === 1 && citrateShouldDrop(userOps[0], e)) {');
     expect(added).toContain('this.mempoolManager.removeUserOp(userOps[0])');
+    // fields are BytesLike upstream: sized with ethers utils, never as strings (TS2345)
+    expect(added).toContain('citrateUtils.arrayify(b).length');
   });
 
   it('sizes an op like its ABI encoding inside handleOps', () => {
