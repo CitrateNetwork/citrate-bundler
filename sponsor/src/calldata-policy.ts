@@ -13,6 +13,12 @@
  * account can make succeed (mintByAttestor authorises msg.sender) is never sponsored for
  * anyone else, whose op would revert in execution and still burn sponsored gas.
  *
+ * `maxValueWei` (optional, decimal wei > 0, only together with `senders`): a call matching the
+ * rule may carry value up to the cap, paid from the account's own balance (the paymaster pays gas
+ * only). G-16: role:FLCoordinator's WorkMarket.postPayout carries the offer's coordinator bond.
+ *   { "name": "fl-payout", "target": "0x<WorkMarket>", "selectors": [postPayout, claimBond, withdraw],
+ *     "senders": ["0x<role:FLCoordinator>"], "maxValueWei": "<bond cap>" }
+ *
  * - A native transfer must move value (> 0), carry no data, and go to a deployed block-0-factory
  *   PQAccount (a clone of the pinned implementation): under the bootstrap-only EOA rule (E-6)
  *   value only lives at code-bearing accounts, and limiting the recipient to our own clones
@@ -60,6 +66,8 @@ export interface AllowRule {
   selectors?: readonly Hex[];
   nativeTransfer?: boolean;
   senders?: readonly Address[];
+  /** Value a matching contract call may carry (requires `senders`). */
+  maxValueWei?: bigint;
 }
 
 export type CallRefusal =
@@ -89,7 +97,7 @@ export function parseAllowRules(json: string): AllowRule[] {
     if (typeof r !== 'object' || r === null) throw new Error(`rule ${i}: must be an object`);
     const o = r as Record<string, unknown>;
     if (typeof o.name !== 'string' || o.name.length === 0) throw new Error(`rule ${i}: name required`);
-    const keys = Object.keys(o).filter((k) => !['name', 'target', 'selectors', 'nativeTransfer', 'senders'].includes(k));
+    const keys = Object.keys(o).filter((k) => !['name', 'target', 'selectors', 'nativeTransfer', 'senders', 'maxValueWei'].includes(k));
     let senders: Address[] | undefined;
     if (o.senders !== undefined) {
       if (!Array.isArray(o.senders) || o.senders.length === 0) throw new Error(`rule ${i}: senders must be a non-empty array`);
@@ -100,6 +108,15 @@ export function parseAllowRules(json: string): AllowRule[] {
       if (new Set(senders).size !== senders.length) throw new Error(`rule ${i}: senders repeat`);
     }
     if (keys.length > 0) throw new Error(`rule ${i}: unknown field ${keys[0]}`);
+    let maxValueWei: bigint | undefined;
+    if (o.maxValueWei !== undefined) {
+      if (typeof o.maxValueWei !== 'string' || !/^[1-9][0-9]{0,38}$/.test(o.maxValueWei)) {
+        throw new Error(`rule ${i}: maxValueWei must be a positive decimal amount in wei`);
+      }
+      if (o.nativeTransfer !== undefined) throw new Error(`rule ${i}: a nativeTransfer rule takes no maxValueWei`);
+      if (!senders) throw new Error(`rule ${i}: maxValueWei requires senders (only named protocol accounts move value)`);
+      maxValueWei = BigInt(o.maxValueWei);
+    }
     if (o.nativeTransfer === true) {
       if (o.target !== undefined || o.selectors !== undefined) {
         throw new Error(`rule ${i}: a nativeTransfer rule takes no target or selectors`);
@@ -116,7 +133,7 @@ export function parseAllowRules(json: string): AllowRule[] {
       if (typeof s !== 'string' || !/^0x[0-9a-fA-F]{8}$/.test(s)) throw new Error(`rule ${i}: selector ${String(s)} is not 4 bytes`);
       return s.toLowerCase() as Hex;
     });
-    return { name: o.name, target, selectors, ...(senders ? { senders } : {}) };
+    return { name: o.name, target, selectors, ...(senders ? { senders } : {}), ...(maxValueWei ? { maxValueWei } : {}) };
   });
 }
 
@@ -165,8 +182,10 @@ export async function checkCalls(
   const calls = decodeCalls(callData, deploying);
   if (typeof calls === 'string') return calls;
   for (const call of calls) {
-    if (call.data !== '0x' && call.value !== 0n) return 'value_on_contract_call';
     const rule = rules.find((r) => ruleMatches(r, call, sender));
+    if (call.data !== '0x' && call.value !== 0n && !(rule?.maxValueWei !== undefined && call.value <= rule.maxValueWei)) {
+      return 'value_on_contract_call';
+    }
     if (!rule) return 'call_not_allowed';
     if (rule.nativeTransfer && (isAddressEqual(call.dest, sender) || !(await isPqAccount(call.dest)))) {
       return 'transfer_recipient_not_pq_account';

@@ -251,3 +251,21 @@ op read "op://citrate-soak/<item id>/ml_dsa_65_seed" | ssh citrate-bundler \
 docker compose --profile sponsor up -d --build sponsor caddy
 curl -s https://bundler.citrate.ai/paymaster/healthz   # "status":"ok","keyMatches":true
 ```
+
+### FL coordinator sponsorship rules (owner round 8 item 4, CUTOVER G-16)
+
+The FL coordinator's chain writes leave as UserOps from two block-0 PQAccounts
+(`citrate-fl-pq-send`, citrate-compute-pool). Add two sender-scoped rules to
+`SPONSOR_ALLOW_RULES` (addresses from the book; selectors from `cast sig`):
+
+```json
+{ "name": "fl-commit", "target": "<book FederatedRoundLedger>",
+  "selectors": ["<registerCluster>", "<commitRound>"], "senders": ["<role:FLCommitter>"] },
+{ "name": "fl-payout", "target": "<book WorkMarket>",
+  "selectors": ["<postPayout>", "<claimBond>", "<withdraw>"], "senders": ["<role:FLCoordinator>"],
+  "maxValueWei": "<largest coordinator bond the soak allows>" }
+```
+
+`maxValueWei` lets that one rule carry value (postPayout's coordinator bond, paid from the
+coordinator account's own balance; the paymaster pays gas only). It is refused without
+`senders`; every other contract call still carries 0.
