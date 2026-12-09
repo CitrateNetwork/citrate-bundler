@@ -89,6 +89,7 @@ function chainAnswer(method: string, params: unknown[]): { result?: unknown; err
   if (chainDown) return { error: { code: -32000, message: 'node unavailable' } };
   if (method === 'eth_getCode') return { result: code.get(String(params[0]).toLowerCase()) ?? '0x' };
   if (method === 'eth_getBlockByNumber') return { result: { number: '0x10', timestamp: toHex(chainNow) } };
+  if (method === 'eth_chainId') return { result: '0x9d0c' };
   if (method !== 'eth_call') return { result: '0x' };
   const call = params[0] as { to: string; from?: string; data: string };
   const to = call.to.toLowerCase();
@@ -168,6 +169,8 @@ let gateUrl = '';
 let redis: InstanceType<typeof RedisMock>;
 let metrics: Metrics;
 const upstreamMethods: string[] = [];
+let sendCount = 0;
+let upstreamSendError = false;
 
 function startServer(handle: (method: string, params: unknown[]) => { result?: unknown; error?: unknown }): Promise<{ server: Server; url: string }> {
   return new Promise((resolve) => {
@@ -200,13 +203,15 @@ function anonConfig(over: Partial<GateConfig> = {}): GateConfig {
     precheckFailOpen: false,
     paymasterDepositAlertWei: 0n,
     operatorBalanceAlertWei: 0n,
-    trustedProxies: [],
+    trustedProxies: ['127.0.0.1'],
     selfServeKeys: false,
     anonSponsored: {
       factory: FACTORY,
       implementation: IMPL,
       accountLimitPerHour: 1000,
       ipLimitPerMinute: 1000,
+      estimateIpLimitPerMinute: 1000,
+      estimateSenderLimitPerMinute: 1000,
       backoffBaseSec: 60,
       backoffMaxSec: 3600,
     },
@@ -228,7 +233,7 @@ async function startGate(config: GateConfig): Promise<void> {
 }
 
 let nextId = 1;
-async function rpc(method: string, params: unknown[], headers: Record<string, string> = {}) {
+async function rpc(method: string, params: unknown[], headers: Record<string, string> = {}): Promise<{ result?: unknown; error?: { code: number; message: string } }> {
   const res = await fetch(`${gateUrl}/rpc`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
@@ -239,9 +244,10 @@ async function rpc(method: string, params: unknown[], headers: Record<string, st
 const send = (op: unknown, headers: Record<string, string> = {}) => rpc('eth_sendUserOperation', [op, ENTRY_POINT], headers);
 
 beforeAll(async () => {
-  upstream = await startServer((method) => {
+  upstream = await startServer((method, params) => {
     upstreamMethods.push(method);
-    if (method === 'eth_sendUserOperation') return { result: `0x${'ab'.repeat(32)}` };
+    if (method === 'eth_sendUserOperation') return { result: upstreamSendError ? undefined : `0x${(++sendCount).toString(16).padStart(64, '0')}`, ...(upstreamSendError ? { error: { code: -32500, message: 'AA24 signature error' } } : {}) };
+    if (method === 'eth_getUserOperationReceipt' || method === 'eth_getUserOperationByHash') return { result: { userOpHash: (params as string[])[0] } };
     if (method === 'eth_estimateUserOperationGas') return { result: { preVerificationGas: '0x1' } };
     if (method === 'eth_supportedEntryPoints') return { result: [ENTRY_POINT] };
     return { result: null };
@@ -264,6 +270,7 @@ beforeEach(async () => {
   pkHashOnChain = SPONSOR_PK_HASH;
   paymasterCalls.length = 0;
   upstreamMethods.length = 0;
+  upstreamSendError = false;
   await startGate(anonConfig());
 });
 
@@ -396,7 +403,7 @@ describe('anonymous access: admitted for sponsored block-0 factory ops', () => {
   it('admits a sponsored first-op deploy from the block-0 factory', async () => {
     const r = await send(deployOp(1));
     expect(r.error).toBeUndefined();
-    expect(r.result).toBe(`0x${'ab'.repeat(32)}`);
+    expect(r.result).toMatch(/^0x[0-9a-f]{64}$/);
     expect(upstreamMethods).toEqual(['eth_sendUserOperation']);
     // The chain was asked as the EntryPoint would ask, with the op's real maxCost.
     const gas = 0x7a120n + 0x0n + 0x30d40n + 0x0n + 0x186a0n;
@@ -409,7 +416,7 @@ describe('anonymous access: admitted for sponsored block-0 factory ops', () => {
     code.set(a.toLowerCase(), cloneRuntime(IMPL));
     const r1 = await send(accountOp(5), { 'x-citrate-pq-account-creation': encodeCreateAccount(creation(5)) });
     expect(r1.error).toBeUndefined();
-    const r2 = await send(accountOp(5));
+    const r2 = await send(accountOp(5, { nonce: '0x2' }));
     expect(r2.error).toBeUndefined();
     expect(upstreamMethods).toEqual(['eth_sendUserOperation', 'eth_sendUserOperation']);
   });
@@ -437,10 +444,26 @@ describe('anonymous access: admitted for sponsored block-0 factory ops', () => {
     expect(r.error?.message).toMatch(/sponsor_signature_invalid/);
   });
 
-  it('admits the read-only lookups a member wallet needs (receipt, entry points)', async () => {
+  it('keeps entry points and chain id keyless', async () => {
     expect((await rpc('eth_supportedEntryPoints', [])).error).toBeUndefined();
-    expect((await rpc('eth_getUserOperationReceipt', [`0x${'ab'.repeat(32)}`])).error).toBeUndefined();
-    expect(upstreamMethods).toEqual(['eth_supportedEntryPoints', 'eth_getUserOperationReceipt']);
+    expect((await rpc('eth_chainId', [])).error).toBeUndefined();
+    expect(upstreamMethods).toEqual(['eth_supportedEntryPoints', 'eth_chainId']);
+  });
+
+  it('lead decision: keyless receipt / op-by-hash only for ops admitted through the keyless path', async () => {
+    const sent = await send(deployOp(1));
+    const hash = sent.result as string;
+    expect((await rpc('eth_getUserOperationReceipt', [hash])).error).toBeUndefined();
+    expect((await rpc('eth_getUserOperationByHash', [hash])).error).toBeUndefined();
+    const other = `0x${'cd'.repeat(32)}`;
+    const r1 = await rpc('eth_getUserOperationReceipt', [other]);
+    expect(r1.error?.code).toBe(-32001);
+    expect(r1.error?.message).toMatch(/op_hash_not_keyless/);
+    const r2 = await rpc('eth_getUserOperationByHash', [other]);
+    expect(r2.error?.message).toMatch(/op_hash_not_keyless/);
+    expect((await rpc('eth_getUserOperationReceipt', ['0x12'])).error?.message).toMatch(/op_hash_not_keyless/);
+    // the tracked hash expires
+    expect(await redis.ttl(`bundler:anon:ophash:${hash.toLowerCase()}`)).toBeGreaterThan(0);
   });
 
   it('keyed callers keep their path: a valid key may still send a self-paid op', async () => {
@@ -455,14 +478,14 @@ describe('anonymous access: admitted for sponsored block-0 factory ops', () => {
 describe('anonymous rate limits', () => {
   it('per-account limit trips, then locks the account out with backoff', async () => {
     await startGate(anonConfig({ anonSponsored: { ...anonConfig().anonSponsored!, accountLimitPerHour: 2 } }));
-    expect((await send(deployOp(7))).error).toBeUndefined();
-    expect((await send(deployOp(7))).error).toBeUndefined();
-    const third = await send(deployOp(7));
+    expect((await send(deployOp(7, { callGasLimit: '0x1' }))).error).toBeUndefined();
+    expect((await send(deployOp(7, { callGasLimit: '0x2' }))).error).toBeUndefined();
+    const third = await send(deployOp(7, { callGasLimit: '0x3' }));
     expect(third.error?.code).toBe(-32005);
     expect(third.error?.message).toMatch(/per-account/);
     expect(third.error?.message).toMatch(/retry after 60s/);
     // Still locked (no new strike, the time left).
-    const fourth = await send(deployOp(7));
+    const fourth = await send(deployOp(7, { callGasLimit: '0x4' }));
     expect(fourth.error?.code).toBe(-32005);
     // Another account is unaffected.
     expect((await send(deployOp(8))).error).toBeUndefined();
@@ -538,5 +561,120 @@ describe('one source of truth for the factory-origin rule', () => {
     const gate = readFileSync(join(here, '..', 'src', 'account-origin.ts'), 'utf8');
     const sponsor = readFileSync(join(here, '..', '..', 'sponsor', 'src', 'account-origin.ts'), 'utf8');
     expect(gate).toBe(sponsor);
+  });
+});
+
+describe('REVIEWER-C3 on #23', () => {
+  const limited = (over: Record<string, number>) => startGate(anonConfig({ anonSponsored: { ...anonConfig().anonSponsored!, ...over } }));
+
+  it('C3-1: keyless estimates naming a member never touch the member\'s send bucket or lockout', async () => {
+    await limited({ accountLimitPerHour: 2 });
+    const victim = 20;
+    expect((await send(deployOp(victim, { callGasLimit: '0x1' }))).error).toBeUndefined();
+    for (let i = 0; i < 31; i++) {
+      await rpc('eth_estimateUserOperationGas', [deployOp(victim, { ...sponsoredFields(ZERO_SIG), callGasLimit: toHex(100 + i) }), ENTRY_POINT]);
+    }
+    const r = await send(deployOp(victim, { callGasLimit: '0x2' }));
+    expect(r.error).toBeUndefined();
+  });
+
+  it('C3-1: estimates have their own per-IP budget (sends unaffected)', async () => {
+    await limited({ estimateIpLimitPerMinute: 2 });
+    for (let i = 0; i < 2; i++) expect((await rpc('eth_estimateUserOperationGas', [deployOp(30 + i, sponsoredFields(ZERO_SIG)), ENTRY_POINT])).error).toBeUndefined();
+    const r = await rpc('eth_estimateUserOperationGas', [deployOp(33, sponsoredFields(ZERO_SIG)), ENTRY_POINT]);
+    expect(r.error?.code).toBe(-32005);
+    expect(r.error?.message).toMatch(/estimate per-IP/);
+    expect((await send(deployOp(34))).error).toBeUndefined();
+  });
+
+  it('C3-1: the per-sender estimate budget is per caller IP and never locks out', async () => {
+    await limited({ estimateSenderLimitPerMinute: 2 });
+    const est = (n: number, ip: string) =>
+      rpc('eth_estimateUserOperationGas', [deployOp(40, { ...sponsoredFields(ZERO_SIG), callGasLimit: toHex(n) }), ENTRY_POINT], { 'x-real-ip': ip });
+    expect((await est(1, '203.0.113.7')).error).toBeUndefined();
+    expect((await est(2, '203.0.113.7')).error).toBeUndefined();
+    const over = await est(3, '203.0.113.7');
+    expect(over.error?.code).toBe(-32005);
+    expect(over.error?.message).toMatch(/estimate per-sender/);
+    // another caller is not affected, and no lockout key exists for the sender
+    expect((await est(4, '198.51.100.9')).error).toBeUndefined();
+    expect(await redis.keys('bundler:anon:lock:*')).toEqual([]);
+  });
+
+  it('C3-2: a replay of a sponsored op with a junk account signature is never charged to the member', async () => {
+    await limited({ accountLimitPerHour: 1 });
+    const op = deployOp(50);
+    expect((await send(op)).error).toBeUndefined();
+    for (let i = 0; i < 5; i++) await send({ ...op, signature: toHex(1000 + i, { size: 4 }) });
+    // The member's per-account bucket holds exactly the one original approval: no replay was
+    // charged, so no strike and no lockout exist for the member.
+    const buckets = await redis.keys(`bundler:anon:rl:account:${accountOf(creation(50)).toLowerCase()}:*`);
+    expect(buckets.length).toBe(1);
+    expect(await redis.get(buckets[0]!)).toBe('1');
+    expect(await redis.keys('bundler:anon:strike:account:*')).toEqual([]);
+  });
+
+  it('C3-2: replays do not consume the member\'s quota (limit 2: original + replays + one new op all fine)', async () => {
+    await limited({ accountLimitPerHour: 2 });
+    const op = deployOp(51);
+    expect((await send(op)).error).toBeUndefined();
+    for (let i = 0; i < 3; i++) await send({ ...op, signature: toHex(2000 + i, { size: 4 }) });
+    expect((await send(deployOp(51, { callGasLimit: '0x9' }))).error).toBeUndefined();
+  });
+
+  it('C3-2: an exact duplicate is dropped before the bundler', async () => {
+    const op = deployOp(52);
+    expect((await send(op)).error).toBeUndefined();
+    const dup = await send(op);
+    expect(dup.error?.message).toMatch(/duplicate_op/);
+    expect(upstreamMethods.filter((m) => m === 'eth_sendUserOperation').length).toBe(1);
+  });
+
+  it('C3-2: resends of one approval with other account signatures are capped', async () => {
+    const op = deployOp(53);
+    await send(op);
+    const outs: (string | undefined)[] = [];
+    for (let i = 0; i < 6; i++) outs.push((await send({ ...op, signature: toHex(3000 + i, { size: 4 }) })).error?.message);
+    expect(outs.filter((m) => m && /approval_resend_limit/.test(m)).length).toBeGreaterThan(0);
+    expect(upstreamMethods.filter((m) => m === 'eth_sendUserOperation').length).toBeLessThanOrEqual(4);
+  });
+
+  it('C3-2: an op the bundler rejected may be sent again unchanged (not a duplicate)', async () => {
+    upstreamSendError = true;
+    const op = deployOp(54);
+    await send(op);
+    upstreamSendError = false;
+    expect((await send(op)).error).toBeUndefined();
+  });
+
+  it('C3-3: estimates never write the creation memo', async () => {
+    await rpc('eth_estimateUserOperationGas', [deployOp(60, sponsoredFields(ZERO_SIG)), ENTRY_POINT]);
+    expect(await redis.keys('bundler:anon:creation:*')).toEqual([]);
+  });
+
+  it('C3-3: an admitted send writes the memo with a TTL', async () => {
+    await send(deployOp(61));
+    const key = `bundler:anon:creation:${accountOf(creation(61)).toLowerCase()}`;
+    expect(await redis.get(key)).not.toBeNull();
+    const ttl = await redis.ttl(key);
+    expect(ttl).toBeGreaterThan(0);
+    expect(ttl).toBeLessThanOrEqual(30 * 24 * 3600);
+  });
+
+  it('C3-3: a creation over the size cap is never stored', async () => {
+    const big: AccountCreation = { ...creation(62), cfg: { ...creation(62).cfg, signers: Array.from({ length: 600 }, (_, i) => keccak256(toHex(`s${i}`))) } };
+    const op = deployOp(62, { sender: accountOf(big), factoryData: encodeCreateAccount(big) });
+    expect((await send(op)).error).toBeUndefined();
+    expect(await redis.keys('bundler:anon:creation:*')).toEqual([]);
+  });
+
+  it('IPv6 callers share one anonymous per-IP bucket per /64', async () => {
+    await limited({ ipLimitPerMinute: 2 });
+    const h = (ip: string) => ({ 'x-real-ip': ip });
+    expect((await send(deployOp(70), h('2001:db8:1:2::1'))).error).toBeUndefined();
+    expect((await send(deployOp(71), h('2001:db8:1:2:ffff::9'))).error).toBeUndefined();
+    const r = await send(deployOp(72), h('2001:0db8:0001:0002:abcd:0:0:7'));
+    expect(r.error?.message).toMatch(/per-IP/);
+    expect((await send(deployOp(73), h('2001:db8:1:3::1'))).error).toBeUndefined();
   });
 });
