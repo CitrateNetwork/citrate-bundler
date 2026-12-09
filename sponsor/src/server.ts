@@ -89,6 +89,11 @@ export async function health(deps: ServerDeps): Promise<{ ok: boolean; checks: R
     const chainId = await chain.chainId();
     checks.chainId = chainId.toString();
     if (chainId !== config.chainId) ok = false;
+    const t = await chain.latestTimestamp();
+    const host = BigInt(Math.floor((deps.now ?? Date.now)() / 1000));
+    const drift = t > host ? t - host : host - t;
+    checks.clockDriftSec = drift.toString();
+    if (config.maxChainClockDriftSec !== null && drift > BigInt(config.maxChainClockDriftSec)) ok = false;
     const s = await chain.paymasterState();
     checks.paused = s.paused;
     checks.keyMatches = s.sponsorPkHash.toLowerCase() === key.publicKeyHash.toLowerCase();
