@@ -3,8 +3,10 @@
  *
  * Sits between Caddy and the eth-infinitism bundler:
  *
- *   POST /rpc      → API-key check (item 12) → per-IP/per-key rate
- *                    limit (item 13) → paymaster pre-check on
+ *   POST /rpc      → API-key check (item 12), or, with no key, the
+ *                    anonymous rule for sponsored block-0 PQAccount ops
+ *                    (anon-sponsored.ts) → per-IP/per-key rate limit
+ *                    (item 13) → paymaster pre-check on
  *                    eth_sendUserOperation (item 14) → proxy upstream.
  *   GET  /metrics  → Prometheus exposition (R3 gate).
  *   GET  /healthz  → composite health: upstream bundler + Redis.
@@ -24,6 +26,7 @@ import { AlertWatcher } from './alerts.js';
 import { isTrustedProxy } from './netmatch.js';
 import { log } from './log.js';
 import { opSizeVerdict, type OpLike } from './op-size.js';
+import { ANON_OP_METHODS, ANON_READ_METHODS, CREATION_HEADER, createAnonGate, type AnonGate } from './anon-sponsored.js';
 
 /**
  * BUN-B-012: the gate proxies *any* JSON-RPC method to the upstream bundler,
@@ -43,6 +46,14 @@ const ALLOWED_METHODS = new Set<string>([
   'web3_clientVersion',
 ]);
 
+/** Rate-limit refusals of the keyless rule: metric bucket and message. */
+const ANON_LIMIT_LABELS: Partial<Record<string, { bucket: string; text: string }>> = {
+  rate_limited_ip: { bucket: 'anon_ip', text: 'per-IP' },
+  rate_limited_account: { bucket: 'anon_account', text: 'per-account' },
+  rate_limited_estimate_ip: { bucket: 'anon_estimate_ip', text: 'estimate per-IP' },
+  rate_limited_estimate_sender: { bucket: 'anon_estimate_sender', text: 'estimate per-sender' },
+};
+
 /** BUN-B-014: bound every outbound call so a slow/wedged peer cannot pin a handler. */
 const UPSTREAM_TIMEOUT_MS = 30_000;
 const CHAIN_PROBE_TIMEOUT_MS = 5_000;
@@ -58,7 +69,14 @@ interface JsonRpcRequest {
 
 export interface GateDeps {
   config: GateConfig;
-  redis: RedisLike & RateLimitRedis & { ping(): Promise<string> };
+  redis: RedisLike &
+    RateLimitRedis & {
+      ping(): Promise<string>;
+      get(key: string): Promise<string | null>;
+      set(key: string, value: string, ...args: unknown[]): Promise<unknown>;
+      ttl(key: string): Promise<number>;
+      del(key: string): Promise<number>;
+    };
   metrics: Metrics;
 }
 
@@ -134,6 +152,19 @@ function bearerToken(req: IncomingMessage): string | undefined {
 /** Build the request handler (exported so tests drive it without sockets). */
 export function createGateHandler(deps: GateDeps) {
   const { config, redis, metrics } = deps;
+
+  // Owner decision 2026-12-09T20:09Z: built only when GATE_ANON_SPONSORED pinned everything
+  // (config.ts refuses the boot otherwise), so a half-configured anonymous path cannot exist.
+  const anon: AnonGate | undefined =
+    config.anonSponsored && config.paymaster && config.entryPoint
+      ? createAnonGate({
+          config: config.anonSponsored,
+          chainRpcUrl: config.chainRpcUrl,
+          paymaster: config.paymaster as `0x${string}`,
+          entryPoint: config.entryPoint as `0x${string}`,
+          redis,
+        })
+      : undefined;
 
   // BUN-B-008: /healthz is unauthenticated and (per Caddyfile) public, and
   // each probe costs one upstream JSON-RPC round-trip + one Redis PING. Cache
@@ -273,8 +304,12 @@ export function createGateHandler(deps: GateDeps) {
     }
 
     // ── API key (item 12) ──────────────────────────────────────────
+    // A presented key is always judged as a key: an invalid one is refused and never falls
+    // through to the anonymous rule. With no key, the anonymous rule (anon-sponsored.ts) is the
+    // only way in, for the methods it covers, and it is decided after the per-IP limit below.
     const key = bearerToken(req);
     let keyValid = false;
+    let anonymous = false;
     if (key !== undefined) {
       keyValid = await validateApiKey(redis, key);
       if (!keyValid) {
@@ -284,10 +319,14 @@ export function createGateHandler(deps: GateDeps) {
         return;
       }
     } else if (config.requireApiKey) {
-      metrics.inc('bundler_gate_unauthorized_total');
-      log('warn', 'missing api key', { ip, method });
-      rpcError(res, id, -32001, 'API key required (Authorization: Bearer bk_…)');
-      return;
+      if (anon && (ANON_OP_METHODS.has(method) || ANON_READ_METHODS.has(method))) {
+        anonymous = true;
+      } else {
+        metrics.inc('bundler_gate_unauthorized_total');
+        log('warn', 'missing api key', { ip, method });
+        rpcError(res, id, -32001, 'API key required (Authorization: Bearer bk_…)');
+        return;
+      }
     }
 
     // ── Rate limits (item 13) ──────────────────────────────────────
@@ -326,6 +365,39 @@ export function createGateHandler(deps: GateDeps) {
       }
     }
 
+    // ── Anonymous rule (owner decision 2026-12-09T20:09Z) ──────────
+    let anonOpKey: string | undefined;
+    if (anonymous && anon) {
+      const proof = req.headers[CREATION_HEADER];
+      const v = await anon.verdict(method, rpc.params, ip, typeof proof === 'string' ? proof : undefined);
+      if (!v.ok) {
+        const limit = ANON_LIMIT_LABELS[v.reason];
+        if (limit) {
+          metrics.inc('bundler_gate_rate_limited_total', { bucket: limit.bucket });
+        } else {
+          metrics.inc('bundler_gate_unauthorized_total');
+        }
+        metrics.inc('bundler_gate_anon_refused_total', { reason: v.reason });
+        log('warn', 'anonymous refused', { ip, method, sender: v.sender, reason: v.reason });
+        if (limit) {
+          rpcError(res, id, -32005, `rate limit exceeded (anonymous ${limit.text}); retry after ${v.retryAfterSec ?? 60}s`);
+        } else if (v.reason === 'duplicate_op' || v.reason === 'approval_resend_limit') {
+          rpcError(res, id, -32602, `anonymous op refused: ${v.reason} (this sponsored op was already submitted)`);
+        } else {
+          rpcError(
+            res,
+            id,
+            -32001,
+            `API key required: anonymous access covers only sponsored ops from block-0 PQAccounts (${v.reason})`,
+          );
+        }
+        return;
+      }
+      metrics.inc('bundler_gate_anon_admitted_total', { method, kind: v.kind });
+      anonOpKey = v.opKey;
+      if (v.kind !== 'read') log('info', 'anonymous admitted', { ip, method, sender: v.sender, kind: v.kind });
+    }
+
     // ── Paymaster pre-check (item 14) ──────────────────────────────
     if (method === 'eth_sendUserOperation' && config.paymaster) {
       const op = (rpc.params?.[0] ?? {}) as RpcUserOpLike;
@@ -359,6 +431,19 @@ export function createGateHandler(deps: GateDeps) {
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       });
       const body = await upstream.text();
+      if (anon && anonOpKey !== undefined) {
+        // Keyless send: the accepted op's hash becomes keyless-readable; a refused op may be
+        // sent again unchanged (REVIEWER-C3 C3-2 dedupe releases it).
+        let accepted: unknown;
+        try {
+          const j = JSON.parse(body) as { result?: unknown; error?: unknown };
+          accepted = upstream.ok && j.error === undefined ? j.result : undefined;
+        } catch {
+          accepted = undefined;
+        }
+        if (accepted !== undefined) await anon.recordAdmittedHash(accepted);
+        else await anon.release(anonOpKey);
+      }
       metrics.inc('bundler_gate_requests_total', {
         method,
         outcome: upstream.ok ? 'ok' : `http_${upstream.status}`,
@@ -369,10 +454,12 @@ export function createGateHandler(deps: GateDeps) {
         status: upstream.status,
         ms: Date.now() - started,
         authed: keyValid,
+        anonymous,
       });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(body);
     } catch (err) {
+      if (anon && anonOpKey !== undefined) await anon.release(anonOpKey);
       metrics.inc('bundler_gate_upstream_errors_total');
       log('error', 'upstream unreachable', { method, err: String(err) });
       rpcError(res, id, -32003, 'bundler upstream unreachable');

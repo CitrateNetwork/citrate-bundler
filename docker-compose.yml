@@ -78,6 +78,17 @@ services:
       GATE_SELF_SERVE_KEYS: ${GATE_SELF_SERVE_KEYS:-false}
       GATE_IP_LIMIT_PER_MINUTE: ${GATE_IP_LIMIT_PER_MINUTE:-60}
       GATE_KEY_LIMIT_PER_MINUTE: ${GATE_KEY_LIMIT_PER_MINUTE:-600}
+      # Owner decision 2026-12-09T20:09Z: keyless access ONLY for sponsored UserOps of
+      # block-0-factory PQAccounts (gate/src/anon-sponsored.ts). Off unless "true"; when on
+      # the gate refuses to boot without the tok1b-verifying paymaster, the entry point and
+      # the pinned factory + implementation (the same book values the sponsor uses).
+      GATE_ANON_SPONSORED: ${GATE_ANON_SPONSORED:-false}
+      GATE_PQ_ACCOUNT_FACTORY: ${PQ_ACCOUNT_FACTORY:-}
+      GATE_PQ_ACCOUNT_IMPLEMENTATION: ${PQ_ACCOUNT_IMPLEMENTATION:-}
+      GATE_ANON_ACCOUNT_LIMIT_PER_HOUR: ${GATE_ANON_ACCOUNT_LIMIT_PER_HOUR:-30}
+      GATE_ANON_IP_LIMIT_PER_MINUTE: ${GATE_ANON_IP_LIMIT_PER_MINUTE:-20}
+      GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE: ${GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE:-20}
+      GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE: ${GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE:-10}
       GATE_ALERT_WEBHOOK_URL: ${GATE_ALERT_WEBHOOK_URL:-}
     expose:
       - "3001"

@@ -274,6 +274,70 @@ on chain time (the paymaster checks `block.timestamp`); with the limit set it re
 host clock (a stalled or wrong chain, or a wrong host clock). Suggested for 40204: `300`. Leave it
 unset on devnets whose block time runs on a slot grid.
 
+### Keyless member access to the bundler (owner decision 2026-12-09T20:09Z)
+
+With `GATE_ANON_SPONSORED=true` the gate admits callers WITHOUT a `bk_` key for:
+
+- `eth_sendUserOperation` when the op names `BUNDLER_ENTRYPOINT` and the
+  Tok1bVerifyingPaymaster, its sender is a block-0 `PQAccountFactory` account,
+  and the paymaster itself (eth_call `validatePaymasterUserOp` from the
+  EntryPoint, ML-DSA-65 precompile 0x0123) accepts the sponsor signature with
+  the validity window open at the latest block's time. The sponsor signs only
+  what its rules approve, so this is the sponsor rules' approval of that op;
+- `eth_estimateUserOperationGas` for the same op with the ERC-7677 stub (zero
+  signature) when the stub's key is the on-chain `sponsorPkHash` and the
+  paymaster is not paused;
+- `eth_supportedEntryPoints`, `eth_chainId` (read-only, the general per-IP limit);
+- `eth_getUserOperationReceipt`, `eth_getUserOperationByHash` only for the hashes
+  of ops admitted through this keyless path (kept 7 days); any other hash needs a key.
+
+Every other method, and any op that fails a check, needs a key; a presented key
+that is invalid is refused and never falls back to keyless. Factory origin:
+a first-op deploy proves itself (`factory`/`factoryData` = `createAccount`, CREATE2
+address = sender); a deployed account sends its `createAccount` calldata once in
+the `X-Citrate-PQ-Account-Creation` header (or was deployed through this gate),
+the gate re-derives the CREATE2 address and requires the clone code of
+`PQ_ACCOUNT_IMPLEMENTATION` at the sender. The gate also checks once that the
+factory's on-chain `implementation()` is the pinned one. Every chain error
+refuses (no fail-open setting applies here).
+
+Limits (per IP = per IPv4 address or per IPv6 /64):
+- sends: `GATE_ANON_IP_LIMIT_PER_MINUTE` (20) before any chain read, then
+  `GATE_ANON_ACCOUNT_LIMIT_PER_HOUR` (30) per sender, charged once per distinct
+  sponsor approval (`sponsorDigest`): a resend of an approved op with other account
+  signature bytes is not charged (at most 3 such resends), an exact duplicate is
+  dropped before the bundler; the first request over a window locks out 60 s,
+  doubling per excursion to 1 h;
+- estimates: `GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE` (20) and
+  `GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE` (10) per (IP, sender) without
+  lockout; they never count against a member's send limit.
+The creation-proof memo is written only for an admitted send, at most 16 KiB, kept
+30 days (refreshed on use). Metrics: `bundler_gate_anon_admitted_total{method,kind}`,
+`bundler_gate_anon_refused_total{reason}`,
+`bundler_gate_rate_limited_total{bucket="anon_ip"|"anon_account"|"anon_estimate_ip"|"anon_estimate_sender"}`; logs
+`anonymous admitted` / `anonymous refused` with ip, sender and reason.
+
+`--unsafe` (BUN-B-001) stays acceptable: every validation entity of an admitted
+op is known code (the pinned factory, a clone of the pinned PQAccount, our
+paymaster), and the paymaster deposit spend is bounded by the sponsor's caps,
+budget and per-account limits. `GATE_REQUIRE_API_KEY` stays `true`.
+
+Go-day steps (OWNER; live host change, after the sponsor is up and chain#646 is live so
+simulation of PQAccount ops works on the node):
+
+```bash
+# 1. .env: CITRATE_AA_PAYMASTER_KIND=tok1b-verifying, CITRATE_AA_PAYMASTER=<book @paymaster>,
+#    BUNDLER_ENTRYPOINT=<book EntryPoint>, PQ_ACCOUNT_FACTORY / PQ_ACCOUNT_IMPLEMENTATION (book),
+#    GATE_ANON_SPONSORED=true
+docker compose up -d --build gate
+docker compose logs gate | grep -m1 'bundler gate listening'   # a pin missing = boot refused
+# 2. keyless self-paid op is refused, metrics show the refusal reason:
+curl -s https://bundler.citrate.ai/ -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"web3_clientVersion","params":[]}'   # -32001 API key required
+docker compose exec gate wget -qO- http://localhost:3001/metrics | grep bundler_gate_anon_
+# Rollback: GATE_ANON_SPONSORED=false and `docker compose up -d gate`.
+```
+
 ### FL coordinator sponsorship rules (owner round 8 item 4, CUTOVER G-16)
 
 The FL coordinator's chain writes leave as UserOps from two block-0 PQAccounts

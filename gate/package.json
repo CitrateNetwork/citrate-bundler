@@ -19,7 +19,8 @@
     "revoke-key": "tsx scripts/revoke-key.ts"
   },
   "dependencies": {
-    "ioredis": "^5.4.1"
+    "ioredis": "^5.4.1",
+    "viem": "2.58.10"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
