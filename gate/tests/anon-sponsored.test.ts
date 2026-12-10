@@ -756,7 +756,53 @@ describe('REVIEWER-C3 follow-up: atomic first-sight decisions', () => {
     expect(await redis.get(buckets[0]!)).toBe('1');
   });
 
+  /**
+   * REVIEWER-C3 on #25: a member over the per-account limit sends a NEW approval as concurrent
+   * copies (other account signatures). Only approvals that were actually CHARGED may have uncharged
+   * resends; a first sight that was refused (or is still being charged) stays refused for the
+   * window, so no copy gets past the limit.
+   */
+  async function overLimitBurst(r: unknown): Promise<number> {
+    redis = r as never;
+    await startGate(anonConfig({ anonSponsored: { ...anonConfig().anonSponsored!, accountLimitPerHour: 1 } }));
+    expect((await send(deployOp(85, { callGasLimit: '0x1' }))).error).toBeUndefined(); // charged: limit used
+    upstreamMethods.length = 0;
+    let admitted = 0;
+    for (let k = 0; k < 4; k++) {
+      const op = deployOp(85, { callGasLimit: toHex(100 + k) });
+      const outs = await Promise.all(Array.from({ length: 6 }, (_, i) => send({ ...op, signature: toHex(7000 + 10 * k + i, { size: 4 }) })));
+      admitted += outs.filter((o) => o.error === undefined).length;
+    }
+    return admitted;
+  }
+
+  it('over the limit, concurrent copies of new approvals are never admitted (latency mock)', async () => {
+    expect(await overLimitBurst(slowRedis(redis))).toBe(0);
+    expect(upstreamMethods.filter((m) => m === 'eth_sendUserOperation').length).toBe(0);
+  });
+
+  it('a refused approval stays refused for its window (a later resend is not admitted)', async () => {
+    await startGate(anonConfig({ anonSponsored: { ...anonConfig().anonSponsored!, accountLimitPerHour: 1 } }));
+    expect((await send(deployOp(86, { callGasLimit: '0x1' }))).error).toBeUndefined();
+    const op = deployOp(86, { callGasLimit: '0x2' });
+    expect((await send(op)).error?.code).toBe(-32005);
+    const again = await send({ ...op, signature: toHex(7999, { size: 4 }) });
+    expect(again.error).toBeDefined();
+    expect(again.error?.message).toMatch(/approval_not_charged/);
+  });
+
   // A real Redis, when the host offers one (GATE_TEST_REDIS_URL); CI has none and skips it.
+  it.skipIf(!process.env.GATE_TEST_REDIS_URL)('against a real Redis: over the limit, concurrent copies of new approvals are never admitted', async () => {
+    const real = new Redis(process.env.GATE_TEST_REDIS_URL!, { db: 14 });
+    await real.flushdb();
+    try {
+      expect(await overLimitBurst(real)).toBe(0);
+    } finally {
+      await real.flushdb();
+      real.disconnect();
+    }
+  });
+
   const realUrl = process.env.GATE_TEST_REDIS_URL;
   it.skipIf(!realUrl)('against a real Redis: concurrent copies of one op, exactly one forwarded', async () => {
     const real = new Redis(realUrl!, { db: 15 });

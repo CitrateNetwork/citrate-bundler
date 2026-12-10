@@ -30,7 +30,8 @@ const ROTATE: Hex = '0x7353a2b1';
 let identity: Server;
 let identityUrl = '';
 const answers = new Map<string, { status: number; body: unknown }>();
-const seen: { auth?: string; account?: string; cosigners?: string; path?: string }[] = [];
+const seen: { auth?: string; account?: string; cosigners?: string; path?: string; keys?: string[] }[] = [];
+const logLines: string[] = [];
 
 function answer(account: Address, status: number, body: unknown): void {
   answers.set(account.toLowerCase(), { status, body });
@@ -40,7 +41,7 @@ beforeAll(async () => {
   identity = createServer((req: IncomingMessage, res) => {
     const u = new URL(req.url ?? '/', 'http://x');
     const account = u.searchParams.get('account') ?? '';
-    seen.push({ auth: req.headers.authorization, account, cosigners: u.searchParams.get('cosigners') ?? '', path: u.pathname });
+    seen.push({ auth: req.headers.authorization, account, cosigners: u.searchParams.get('cosigners') ?? '', path: u.pathname, keys: [...u.searchParams.keys()] });
     const a = answers.get(account.toLowerCase());
     res.writeHead(a?.status ?? 404, { 'content-type': 'application/json' });
     res.end(JSON.stringify(a?.body ?? { error: 'no_identity' }));
@@ -52,6 +53,7 @@ afterAll(() => identity.close());
 beforeEach(() => {
   answers.clear();
   seen.length = 0;
+  logLines.length = 0;
 });
 
 function checker(url = identityUrl): KycChecker {
@@ -61,7 +63,7 @@ function checker(url = identityUrl): KycChecker {
 function setup(kyc: KycChecker = checker()) {
   const key = testKey();
   const chain = new FakeChain(key);
-  const sponsor = createSponsor({ config: testConfig(), key, chain, redis: memRedis(), log: createLogger(() => undefined), now: () => T0, kyc });
+  const sponsor = createSponsor({ config: testConfig(), key, chain, redis: memRedis(), log: createLogger((l) => logLines.push(l)), now: () => T0, kyc });
   return { chain, sponsor };
 }
 
@@ -93,16 +95,16 @@ describe('membership mint sponsorship asks identity for the member\'s KYC', () =
     expect(seen[0]!.auth).toBe(`Bearer ${SHARED_FIXTURE}`);
     expect(seen[0]!.path).toBe('/membership/kyc-status');
     expect(getAddress(seen[0]!.account!)).toBe(a);
-    // the account's classical co-signers, from the CREATE2-verified config
-    expect(seen[0]!.cosigners!.toLowerCase()).toBe(creation().cfg.signerCosigners.join(',').toLowerCase());
+    // REVIEWER-C3 on #25: only the account (proof of control lives in identity); no co-signer list
+    expect(seen[0]!.keys).toEqual(['account']);
   });
 
   it('refuses the mint (stub and sign) when the member\'s KYC is expired', async () => {
     const { sponsor } = setup();
     const a = accountOf(creation());
     answer(a, 200, { account: a, status: 'kyc_expired' });
-    expect(await refusal(sponsor.stub([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_expired');
-    expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_expired');
+    expect(await refusal(sponsor.stub([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_refused');
+    expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_refused');
   });
 
   it('refuses on every other gate answer, no identity, or ambiguity', async () => {
@@ -110,17 +112,17 @@ describe('membership mint sponsorship asks identity for the member\'s KYC', () =
     const a = accountOf(creation());
     for (const s of ['kyc_not_verified', 'not_adult', 'no_person', 'person_revoked']) {
       answer(a, 200, { account: a, status: s });
-      expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe(s);
+      expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_refused');
     }
     answers.clear();
-    expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_no_identity');
+    expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_refused');
     answer(a, 409, { error: 'ambiguous_identity' });
-    expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_ambiguous');
+    expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_refused');
   });
 
   it('fails closed: identity down, 5xx, malformed, an unknown status, or an answer for another account', async () => {
     const a = accountOf(creation());
-    expect(await refusal(setup(checker('http://127.0.0.1:1/membership/kyc-status')).sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_unavailable');
+    expect(await refusal(setup(checker('http://127.0.0.1:1/membership/kyc-status')).sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_refused');
     const { sponsor } = setup();
     for (const [status, body] of [
       [503, { error: 'membership_kyc_status_unconfigured' }],
@@ -130,7 +132,7 @@ describe('membership mint sponsorship asks identity for the member\'s KYC', () =
       [401, { error: 'unauthorized' }],
     ] as const) {
       answer(a, status, body);
-      expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_unavailable');
+      expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_refused');
     }
   });
 
@@ -143,7 +145,7 @@ describe('membership mint sponsorship asks identity for the member\'s KYC', () =
       functionName: 'executeBatch',
       args: [[a, MEMBER_SBT], [0n, 0n], [ROTATE, `${MINT_SELECTOR}${a.slice(2).toLowerCase().padStart(64, '0')}`]],
     });
-    expect(await refusal(sponsor.sign([rpcOp({ callData, callGasLimit: '0x30d40' }), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_expired');
+    expect(await refusal(sponsor.sign([rpcOp({ callData, callGasLimit: '0x30d40' }), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_refused');
   });
 
   it('a verified member cannot carry a mint TO another account (the KYC check is about the sender)', async () => {
@@ -163,6 +165,44 @@ describe('membership mint sponsorship asks identity for the member\'s KYC', () =
     const res = await sponsor.sign([rpcOp(), ENTRY_POINT, CID, {}], '203.0.113.7');
     expect(res.paymasterData.length).toBeGreaterThan(2);
     expect(seen).toHaveLength(0);
+  });
+});
+
+describe('REVIEWER-C3 on #25: no KYC oracle, no KYC borrowing', () => {
+  it('every KYC outcome reaches the client as one generic reason, on the stub too; the detail only in the log', async () => {
+    const { sponsor } = setup();
+    const a = accountOf(creation());
+    const outcomes: string[] = [];
+    for (const [status, body] of [
+      [200, { account: a, status: 'not_adult' }],
+      [200, { account: a, status: 'kyc_expired' }],
+      [200, { account: a, status: 'person_revoked' }],
+      [404, { error: 'no_identity' }],
+      [409, { error: 'ambiguous_identity' }],
+      [503, { error: 'x' }],
+    ] as const) {
+      answer(a, status, body);
+      outcomes.push(await refusal(sponsor.stub([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7')));
+    }
+    expect(new Set(outcomes)).toEqual(new Set(['kyc_refused']));
+    expect(logLines.join()).toMatch(/not_adult/);
+    expect(logLines.join()).toMatch(/kyc_no_identity/);
+  });
+
+  it('no checker configured is the same generic reason', async () => {
+    const key = testKey();
+    const chain = new FakeChain(key);
+    const sponsor = createSponsor({ config: testConfig(), key, chain, redis: memRedis(), log: createLogger(() => undefined), now: () => T0 });
+    expect(await refusal(sponsor.stub([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_refused');
+  });
+
+  it('a config naming a verified member\'s wallet as a co-signer borrows nothing: the sponsor never sends co-signers', async () => {
+    const { sponsor } = setup();
+    const a = accountOf(creation());
+    // identity would answer "verified" only for a query that names the victim's wallet
+    answer(a, 404, { error: 'no_identity' });
+    expect(await refusal(sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_refused');
+    expect(seen.every((q) => (q.keys ?? []).join() === 'account')).toBe(true);
   });
 });
 
