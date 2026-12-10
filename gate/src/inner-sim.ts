@@ -11,9 +11,10 @@
  *     - a first-op deploy (no code yet): each call of the account's execute / executeBatch, eth_call
  *       FROM the sender (msg.sender is the same as when the account makes the call).
  *     Gas = the op's callGasLimit, so an op that would run out of gas is dropped too.
- * F5: a STARK mint needs ~19.3M gas; the producer block limit is 30M and maxBundleGas 25M. Every
+ * F5: a STARK mint uses ~19.97M gas (op actualGasUsed; 19.3M outer); the producer block limit is 30M and maxBundleGas 25M. Every
  *     sponsored op's total gas (verification + call + preVerification + paymaster verification +
- *     postOp) must be at most GATE_MAX_SPONSORED_OP_GAS (default 21M), so one mint always fits
+ *     postOp) must be at most GATE_MAX_SPONSORED_OP_GAS (default 24M, lead 2026-12-10: a real mint
+ *     uses ~19.97M and Core's estimate margins declare ~22M), so one mint always fits
  *     one bundle and one block.
  */
 import { decodeFunctionData, type Hex } from 'viem';
@@ -43,7 +44,7 @@ const EXEC_ABI = [
   },
 ] as const;
 
-export const DEFAULT_MAX_SPONSORED_OP_GAS = 21_000_000n;
+export const DEFAULT_MAX_SPONSORED_OP_GAS = 24_000_000n;
 /** The producer's block gas limit: no op may ever be capped at or above it. */
 export const BLOCK_GAS_LIMIT = 30_000_000n;
 const SIM_TIMEOUT_MS = 10_000;

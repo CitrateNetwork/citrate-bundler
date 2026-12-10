@@ -68,8 +68,9 @@ export interface SponsorConfig {
   kycSecretFile: string | null;
   /**
    * SPONSOR_MAX_OP_GAS (STARK-SOAK F5): the most total gas (verification + call +
-   * preVerification + paymaster gas) one sponsored op may carry. Default 21M: a STARK mint is
-   * ~19.3M; the producer block limit is 30M and maxBundleGas 25M.
+   * preVerification + paymaster gas) one sponsored op may carry. Default 24M (lead 2026-12-10): a
+   * STARK mint uses ~19.97M and Core's estimate margins declare ~22M; the producer block limit is
+   * 30M and maxBundleGas 25M (one capped op + handleOps overhead fits).
    */
   maxOpGas: bigint;
   /** Set only with SPONSOR_ATTESTOR_ACCOUNT; its own limit and cap, everyone else the global ones. */
@@ -173,7 +174,7 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
     mintContract: (env.SPONSOR_MINT_CONTRACT ?? '').trim() ? addr('SPONSOR_MINT_CONTRACT') : null,
     kycStatusUrl: (env.SPONSOR_KYC_STATUS_URL ?? '').trim() || null,
     kycSecretFile: (env.SPONSOR_KYC_STATUS_SECRET_FILE ?? '').trim() || null,
-    maxOpGas: BigInt(int('SPONSOR_MAX_OP_GAS', 21_000_000, 1_000_000, 29_999_999)),
+    maxOpGas: BigInt(int('SPONSOR_MAX_OP_GAS', 24_000_000, 1_000_000, 29_999_999)),
   };
   // Owner decision 2026-12-09: a member mint is sponsored only after identity's KYC check, so a
   // rule that allows member mints needs the check configured (every environment: fail closed).
