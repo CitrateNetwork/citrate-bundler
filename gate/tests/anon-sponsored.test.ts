@@ -868,19 +868,23 @@ describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
     expect(metric('bundler_gate_sponsored_op_rejects_total').join()).toMatch(/simulation_unavailable_keyed_passed/);
   });
 
-  it('caps a sponsored op\'s total gas at 21M by default (one mint per bundle and block)', async () => {
+  it('caps a sponsored op\'s total gas at 24M by default: a real STARK mint as Core declares it fits (lead 2026-12-10)', async () => {
     const key = await mintApiKey(redis as never, 'op2');
-    // 0x7a120 + 0x1312d00 + 0x186a0 + 0x30d40 = 500k + 20M + 100k + 200k = 20.8M: under
-    expect((await send(deployOp(95, { callGasLimit: '0x1312d00' }), { authorization: `Bearer ${key}` })).error).toBeUndefined();
-    // 21.3M: over
-    const r = await send(deployOp(96, { callGasLimit: '0x1343cc0' }), { authorization: `Bearer ${key}` });
+    // A real mint: ~19.97M actual (rehearsal), Core declares ~22M: verification 1M, call 9.5M,
+    // preVerification 11M (the ~630 KB calldata), paymaster verification 200k -> 21.7M.
+    const mint = { verificationGasLimit: toHex(1_000_000), callGasLimit: toHex(9_500_000), preVerificationGas: toHex(11_000_000) };
+    expect((await send(deployOp(95, mint), { authorization: `Bearer ${key}` })).error).toBeUndefined();
+    // Estimate margins up to ~23.9M still fit.
+    expect((await send(deployOp(97, { ...mint, callGasLimit: toHex(11_700_000) }), { authorization: `Bearer ${key}` })).error).toBeUndefined();
+    // 24.05M: over.
+    const r = await send(deployOp(96, { ...mint, callGasLimit: toHex(11_850_000) }), { authorization: `Bearer ${key}` });
     expect(r.error?.code).toBe(-32602);
-    expect(r.error?.message).toMatch(/per-op cap 21000000/);
+    expect(r.error?.message).toMatch(/per-op cap 24000000/);
   });
 
   it('boot refuses a per-op cap at or above the 30M block limit', () => {
     const base = { GATE_REDIS_URL: 'redis://r' };
-    expect(loadConfig(base).maxSponsoredOpGas).toBe(21_000_000n);
+    expect(loadConfig(base).maxSponsoredOpGas).toBe(24_000_000n);
     expect(() => loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: '30000000' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS/);
     expect(() => loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: 'lots' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS/);
     expect(loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: '25000000' }).maxSponsoredOpGas).toBe(25_000_000n);
@@ -892,7 +896,8 @@ describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
     const m = /"maxBundleGas": (\d+)/.exec(sh);
     expect(m).not.toBeNull();
     const bundle = BigInt(m![1]!);
-    expect(bundle).toBeGreaterThanOrEqual(21_000_000n + 1_000_000n);
+    // one op at the 24M default cap plus 1M of handleOps overhead fits the bundle limit
+    expect(bundle).toBeGreaterThanOrEqual(24_000_000n + 1_000_000n);
     expect(bundle).toBeLessThan(30_000_000n);
   });
 });
