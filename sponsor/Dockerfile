@@ -19,5 +19,8 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY --from=build /app/dist ./dist
 EXPOSE 3002
-USER node
+# CUT-339: never the image `node` user (uid 1000, shared with the gate and the bundler) nor root.
+# Compose runs the service as the host's citrate-sponsor user (SPONSOR_UID:SPONSOR_GID), which owns
+# the 0400 key files; this numeric default only keeps a bare `docker run` off uid 1000 and root.
+USER 10001:10001
 CMD ["node", "dist/main.js"]

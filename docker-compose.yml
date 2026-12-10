@@ -103,11 +103,16 @@ services:
   # TOK1B paymaster sponsorship service (owner R7 8b; DEPLOY.md "Paymaster
   # sponsorship service"). Signs Tok1bVerifyingPaymaster sponsorships for
   # block-0-factory PQAccounts with the ML-DSA-65 sponsor key. The key is a
-  # FILE on the host (64 hex chars, owner-only, uid 1000), bind-mounted
+  # FILE on the host (64 hex chars, owner-only, owned by citrate-sponsor), bind-mounted
   # read-only; it is never in .env or the environment. Opt-in profile so an
   # r1007 deploy of this compose file does not start it.
   sponsor:
     profiles: ["sponsor"]
+    # CUT-339 (owner 2026-12-09): the sponsor's OWN system user, never uid 1000 (the gate and the
+    # bundler) nor root. SPONSOR_UID / SPONSOR_GID = `id -u` / `id -g citrate-sponsor`; unset, the
+    # placeholder is not a user, so the container does not start (fail closed). The service also
+    # refuses uid 0 and 1000 itself, and its key loaders refuse files it does not own.
+    user: "${SPONSOR_UID:-SPONSOR_UID-unset}:${SPONSOR_GID:-SPONSOR_GID-unset}"
     build:
       context: ./sponsor
       dockerfile: Dockerfile
@@ -136,7 +141,7 @@ services:
       SPONSOR_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
       # Owner decision 2026-12-09: no sponsored member mint unless identity's
       # GET /membership/kyc-status says the member's KYC passes. The service secret is a FILE
-      # (uid 1000, 0400), never a value here; required when a rule allows member mints.
+      # (owned by citrate-sponsor, 0400), never a value here; required when a rule allows member mints.
       SPONSOR_KYC_STATUS_URL: ${SPONSOR_KYC_STATUS_URL:-}
       SPONSOR_KYC_STATUS_SECRET_FILE: /run/secrets/kyc-status.secret
       # STARK-SOAK F5: one sponsored op's total gas (a mint is ~19.3M; block 30M, bundle 25M).
