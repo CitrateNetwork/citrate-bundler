@@ -382,7 +382,7 @@ export function createGateHandler(deps: GateDeps) {
         log('warn', 'anonymous refused', { ip, method, sender: v.sender, reason: v.reason });
         if (limit) {
           rpcError(res, id, -32005, `rate limit exceeded (anonymous ${limit.text}); retry after ${v.retryAfterSec ?? 60}s`);
-        } else if (v.reason === 'duplicate_op' || v.reason === 'approval_resend_limit') {
+        } else if (v.reason === 'duplicate_op' || v.reason === 'approval_resend_limit' || v.reason === 'approval_not_charged') {
           rpcError(res, id, -32602, `anonymous op refused: ${v.reason} (this sponsored op was already submitted)`);
         } else {
           rpcError(

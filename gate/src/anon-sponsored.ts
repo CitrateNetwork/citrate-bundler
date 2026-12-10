@@ -129,6 +129,7 @@ export type AnonRefusal =
   | 'rate_limited_estimate_sender'
   | 'duplicate_op'
   | 'approval_resend_limit'
+  | 'approval_not_charged'
   | 'limiter_unavailable'
   | 'op_hash_not_keyless';
 
@@ -540,14 +541,16 @@ export function createAnonGate(deps: AnonGateDeps) {
     }
 
     // C3-2: charge per distinct sponsor approval; drop exact duplicates; cap resends.
-    // REVIEWER-C3 follow-up: the op-seen and approval-seen decisions are each ONE atomic
-    // `SET key 1 EX ttl NX`, so two concurrent copies can never both pass as "first".
+    // REVIEWER-C3 on #25: each first-sight decision is one atomic SET NX, and an approval moves
+    // pending -> charged | refused; it is never deleted. Only a CHARGED approval may have uncharged
+    // resends (other account signatures); a pending or refused one refuses every other copy for the
+    // window, so concurrent copies can never get past the per-account limit.
     if (approval === null || opKey === null) return { ok: false, reason: 'chain_unavailable', sender };
     const opSeenKey = OPSEEN_PREFIX + opKey;
     const approvalKey = APPROVAL_PREFIX + approval;
     try {
       if ((await redis.set(opSeenKey, '1', 'EX', approvalTtl, 'NX')) !== 'OK') return { ok: false, reason: 'duplicate_op', sender };
-      const firstSight = (await redis.set(approvalKey, '1', 'EX', approvalTtl, 'NX')) === 'OK';
+      const firstSight = (await redis.set(approvalKey, 'pending', 'EX', approvalTtl, 'NX')) === 'OK';
       if (firstSight) {
         const acct = await hitAnonRate(
           redis,
@@ -556,19 +559,13 @@ export function createAnonGate(deps: AnonGateDeps) {
           { limit: config.accountLimitPerHour, windowSec: 3600, backoffBaseSec: config.backoffBaseSec, backoffMaxSec: config.backoffMaxSec },
           now(),
         );
-        if (!acct.ok) {
-          // Not admitted: forget both marks so the member's later attempt is judged afresh.
-          await redis.del(approvalKey);
-          await redis.del(opSeenKey);
-          return { ok: false, reason: 'rate_limited_account', sender, retryAfterSec: acct.retryAfterSec };
-        }
+        await redis.set(approvalKey, acct.ok ? 'charged' : 'refused', 'EX', approvalTtl, 'XX');
+        if (!acct.ok) return { ok: false, reason: 'rate_limited_account', sender, retryAfterSec: acct.retryAfterSec };
       } else {
+        if ((await redis.get(approvalKey)) !== 'charged') return { ok: false, reason: 'approval_not_charged', sender };
         const resends = await redis.incr(RESENDS_PREFIX + approval);
         if (resends === 1) await redis.expire(RESENDS_PREFIX + approval, approvalTtl);
-        if (resends > MAX_APPROVAL_RESENDS) {
-          await redis.del(opSeenKey);
-          return { ok: false, reason: 'approval_resend_limit', sender };
-        }
+        if (resends > MAX_APPROVAL_RESENDS) return { ok: false, reason: 'approval_resend_limit', sender };
       }
     } catch {
       return { ok: false, reason: 'limiter_unavailable', sender };

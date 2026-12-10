@@ -341,18 +341,21 @@ docker compose exec gate wget -qO- http://localhost:3001/metrics | grep bundler_
 ### Member mints: KYC check, simulation, gas cap (owner decision 2026-12-09; STARK-SOAK F4/F5)
 
 - **KYC.** The sponsor sponsors an op that calls `MemberSBTv2.mint` (0x0c8e0e23, in `execute` or
-  `executeBatch`) only when citrate-identity `GET /membership/kyc-status?account=&cosigners=`
+  `executeBatch`, minting TO the sender) only when citrate-identity `GET /membership/kyc-status?account=`
   answers 200 `status: "verified"` for that account (the membership KYC person gate: verified, not
-  expired, adult, live person). Expired -> `kyc_expired`; no identity -> `kyc_no_identity`;
-  two identities -> `kyc_ambiguous`; identity unreachable / 5xx / malformed -> `kyc_unavailable`.
-  Other ops are unchanged. The sponsor authenticates with its own service secret
-  (`Authorization: Bearer`, a file at `SPONSOR_KYC_STATUS_SECRET_FILE`), the `paymaster-sponsor`
-  entry of identity's `MEMBERSHIP_KYC_STATUS_SECRETS`; it never holds a user token. TLS is the same
-  hybrid PQ policy as the RPC (auth.citrate.ai negotiates X25519MLKEM768, checked 2026-12-10).
+  expired, adult, live person). Every other outcome (expired, not adult, no identity, two
+  identities, identity unreachable, no checker) is refused with ONE generic reason, `kyc_refused`,
+  on the stub and on the signature; the detail is only in the sponsor log
+  (`sponsor.mint_kyc_refused` with `verdict`). Other ops are unchanged.
+  The sponsor authenticates with its own service secret (`Authorization: Bearer`, a file at
+  `SPONSOR_KYC_STATUS_SECRET_FILE`), the `paymaster-sponsor` entry of identity's
+  `MEMBERSHIP_KYC_STATUS_SECRETS`; it never holds a user token. TLS is the same hybrid PQ policy
+  as the RPC (auth.citrate.ai negotiates X25519MLKEM768, checked 2026-12-10).
   A rule allowing 0x0c8e0e23 without `SPONSOR_KYC_STATUS_URL` + the secret file refuses the boot.
-  Identity resolves the account through its PQAccount binding and the wallet registry owner of the
-  account and of its co-signer wallets: a member's account must be bound or co-signed by a wallet
-  linked to their identity, or the mint is refused (`kyc_no_identity`).
+  Identity resolves the member ONLY from proof of control of the account: its PQAccount binding
+  (POST /aa/pq-account, signed by the account) or a wallet-registry link of the account itself.
+  Co-signer addresses in the account's config are never used (they prove nothing). A member's
+  account that is neither bound nor linked cannot get a sponsored mint.
 - **Simulation.** Before signing a mint the sponsor `eth_call`s its execution phase with the op's
   callGasLimit (a first-op deploy: each inner call FROM the sender; a deployed account: the
   EntryPoint's call into it, which needs chain#646). Revert -> `mint_would_revert`; no answer ->

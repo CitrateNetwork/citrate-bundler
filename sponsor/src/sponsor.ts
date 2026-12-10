@@ -22,7 +22,7 @@
  */
 import { decodeFunctionData, encodeFunctionData, getAddress, hexToBytes, isAddressEqual, type Address, type Hex } from 'viem';
 
-import { checkAccountOrigin, decodeCreateAccount, isCloneOf, parseCreationContext } from './account-origin.js';
+import { checkAccountOrigin, isCloneOf, parseCreationContext } from './account-origin.js';
 import { hasMemberMint, memberMintRecipients, type KycChecker } from './kyc-check.js';
 import { checkCalls, PQ_ACCOUNT_EXEC_ABI } from './calldata-policy.js';
 import { type ChainReader, type PaymasterState } from './chain.js';
@@ -211,12 +211,12 @@ export function createSponsor(deps: SponsorDeps) {
       const recipients = memberMintRecipients(op.callData);
       if (recipients === null) refuse('mint_call_malformed', op.sender);
       if (recipients.some((to) => !isAddressEqual(to, op.sender))) refuse('mint_recipient_not_sender', op.sender);
-      if (!deps.kyc) refuse('kyc_check_unconfigured', op.sender);
-      const creation = op.factory !== null ? decodeCreateAccount(op.factoryData) : contextCreation;
-      const verdict = await deps.kyc.check(op.sender, creation?.cfg.signerCosigners ?? []);
+      // REVIEWER-C3 on #25: ONE generic reason to the client for every KYC outcome (stub and
+      // sign), so the sponsor is no KYC oracle; the detail goes to the operator log only.
+      const verdict = deps.kyc ? await deps.kyc.check(op.sender) : 'kyc_check_unconfigured';
       if (verdict !== 'verified') {
         log('info', 'sponsor.mint_kyc_refused', { sender: op.sender, verdict });
-        refuse(verdict, op.sender);
+        refuse('kyc_refused', op.sender);
       }
     }
 

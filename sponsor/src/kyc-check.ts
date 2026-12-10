@@ -6,7 +6,7 @@
  * selector `mint(address,(bytes,bytes,bytes),address)` 0x0c8e0e23. `mintByAttestor` is sent only by
  * the attestor account (identity), which applies the same gate itself before it sends.
  *
- * Data source (Rule 7): citrate-identity `GET /membership/kyc-status?account=&cosigners=`, the same
+ * Data source (Rule 7): citrate-identity `GET /membership/kyc-status?account=`, the same
  * KYC person gate as both membership paths (eligibility.ts checkKycPerson). The sponsor
  * authenticates with ITS OWN service secret (`Authorization: Bearer`), one entry of identity's
  * MEMBERSHIP_KYC_STATUS_SECRETS; it never holds or forwards a user token. The secret is a FILE on
@@ -48,7 +48,7 @@ export type KycVerdict =
 
 export interface KycChecker {
   /** The member's verdict; the sponsor proceeds only on "verified". Never throws. */
-  check(account: Address, cosigners: readonly Address[]): Promise<KycVerdict>;
+  check(account: Address): Promise<KycVerdict>;
 }
 
 /** True when any call the op makes is a MemberSBTv2 member mint. Undecodable = not a call list. */
@@ -155,10 +155,12 @@ export function createKycChecker(opts: KycCheckerOptions): KycChecker {
         })
       : undefined;
 
-  function get(account: Address, cosigners: readonly Address[]): Promise<{ status: number; body: unknown }> {
+  function get(account: Address): Promise<{ status: number; body: unknown }> {
+    // Only the account: identity resolves the member from proof of control of the account itself
+    // (REVIEWER-C3 on #95/#25; co-signer addresses in a config prove nothing).
     const u = new URL(base.toString());
+    u.search = '';
     u.searchParams.set('account', account);
-    if (cosigners.length > 0) u.searchParams.set('cosigners', cosigners.join(','));
     return new Promise((resolve, reject) => {
       const send = u.protocol === 'https:' ? httpsRequest : httpRequest;
       const req = send(
@@ -199,10 +201,10 @@ export function createKycChecker(opts: KycCheckerOptions): KycChecker {
   }
 
   return {
-    async check(account, cosigners) {
+    async check(account) {
       let r: { status: number; body: unknown };
       try {
-        r = await get(getAddress(account), cosigners.map((c) => getAddress(c)));
+        r = await get(getAddress(account));
       } catch {
         return 'kyc_unavailable';
       }
