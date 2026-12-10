@@ -26,6 +26,7 @@ import { AlertWatcher } from './alerts.js';
 import { isTrustedProxy } from './netmatch.js';
 import { log } from './log.js';
 import { opSizeVerdict, type OpLike } from './op-size.js';
+import { DEFAULT_MAX_SPONSORED_OP_GAS, simulateInnerCalls, sponsoredOpGas } from './inner-sim.js';
 import { ANON_OP_METHODS, ANON_READ_METHODS, CREATION_HEADER, createAnonGate, type AnonGate } from './anon-sponsored.js';
 
 /**
@@ -381,7 +382,7 @@ export function createGateHandler(deps: GateDeps) {
         log('warn', 'anonymous refused', { ip, method, sender: v.sender, reason: v.reason });
         if (limit) {
           rpcError(res, id, -32005, `rate limit exceeded (anonymous ${limit.text}); retry after ${v.retryAfterSec ?? 60}s`);
-        } else if (v.reason === 'duplicate_op' || v.reason === 'approval_resend_limit') {
+        } else if (v.reason === 'duplicate_op' || v.reason === 'approval_resend_limit' || v.reason === 'approval_not_charged') {
           rpcError(res, id, -32602, `anonymous op refused: ${v.reason} (this sponsored op was already submitted)`);
         } else {
           rpcError(
@@ -396,6 +397,39 @@ export function createGateHandler(deps: GateDeps) {
       metrics.inc('bundler_gate_anon_admitted_total', { method, kind: v.kind });
       anonOpKey = v.opKey;
       if (v.kind !== 'read') log('info', 'anonymous admitted', { ip, method, sender: v.sender, kind: v.kind });
+    }
+
+    // ── Sponsored-op guards (STARK-SOAK F4/F5) ─────────────────────
+    // A sponsored op is paid by our paymaster even when its inner call reverts (the chain's
+    // fee-exempt check sees only the outer call): simulate the execution phase and drop reverts.
+    // Every sponsored op must fit one bundle and one block.
+    if (method === 'eth_sendUserOperation' && config.paymaster && config.paymasterKind === 'tok1b-verifying') {
+      const op = (rpc.params?.[0] ?? {}) as Record<string, unknown>;
+      const names = typeof op.paymaster === 'string' && op.paymaster.toLowerCase() === config.paymaster.toLowerCase();
+      if (names) {
+        const drop = async (code: number, message: string, reason: string): Promise<void> => {
+          if (anon && anonOpKey !== undefined) await anon.release(anonOpKey);
+          metrics.inc('bundler_gate_sponsored_op_rejects_total', { reason });
+          log('warn', 'sponsored op dropped', { ip, sender: op.sender, reason, anonymous });
+          rpcError(res, id, code, message);
+        };
+        const gas = sponsoredOpGas(op);
+        const cap = config.maxSponsoredOpGas ?? DEFAULT_MAX_SPONSORED_OP_GAS;
+        if (gas === null || gas > cap) {
+          return drop(-32602, `sponsored op gas ${gas ?? 'unknown'} is above the per-op cap ${cap}`, 'gas_cap');
+        }
+        const sim = await simulateInnerCalls(config.chainRpcUrl, config.entryPoint ?? '', op);
+        if (!sim.ok && sim.kind === 'revert') {
+          return drop(-32521, `the op's inner call reverts in simulation; not relayed (the paymaster would pay for it): ${sim.reason}`, 'inner_revert');
+        }
+        if (!sim.ok) {
+          if (anonymous) return drop(-32001, `API key required: anonymous access covers only sponsored ops that simulate (simulation_unavailable)`, 'simulation_unavailable');
+          // Keyed operators (attestor, FL) keep their path while the node cannot simulate (G-19);
+          // the sponsor simulates every mint before it signs.
+          metrics.inc('bundler_gate_sponsored_op_rejects_total', { reason: 'simulation_unavailable_keyed_passed' });
+          log('warn', 'sponsored op not simulable; keyed caller relayed', { ip, sender: op.sender, reason: sim.reason });
+        }
+      }
     }
 
     // ── Paymaster pre-check (item 14) ──────────────────────────────

@@ -11,7 +11,7 @@ import { loadConfig } from '../src/config.js';
 import { createLogger } from '../src/log.js';
 import { health } from '../src/server.js';
 import { createSponsor, SponsorError } from '../src/sponsor.js';
-import { baseEnv, CHAIN_ID, ENTRY_POINT, FakeChain, memRedis, rpcOp, testConfig, testKey } from './helpers.js';
+import { baseEnv, CHAIN_ID, ENTRY_POINT, FakeChain, memRedis, rpcOp, testConfig, testKey, KYC_VERIFIED } from './helpers.js';
 
 const WALL = Date.UTC(2026, 11, 9, 8, 0, 0);
 const CID = toHex(CHAIN_ID);
@@ -23,7 +23,7 @@ function setup(drift: bigint, limit?: string) {
   const config = testConfig(limit === undefined ? {} : { SPONSOR_MAX_CHAIN_CLOCK_DRIFT_SEC: limit });
   const redis = memRedis();
   const log = createLogger(() => {});
-  const sponsor = createSponsor({ config, key, chain, redis, log, now: () => WALL });
+  const sponsor = createSponsor({ kyc: KYC_VERIFIED, config, key, chain, redis, log, now: () => WALL });
   return { sponsor, chain, config, key, redis, log };
 }
 

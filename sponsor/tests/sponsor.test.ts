@@ -21,8 +21,7 @@ import {
   rpcOp,
   testConfig,
   testKey,
-  testSeedHex,
-} from './helpers.js';
+  testSeedHex, KYC_VERIFIED } from './helpers.js';
 
 const T0 = Date.UTC(2026, 11, 9, 8, 0, 0);
 const CID = toHex(CHAIN_ID);
@@ -34,7 +33,7 @@ function setup(envOver: Record<string, string> = {}) {
   const lines: string[] = [];
   const log = createLogger((l) => lines.push(l));
   const config = testConfig(envOver);
-  const sponsor = createSponsor({ config, key, chain, redis, log, now: () => T0 });
+  const sponsor = createSponsor({ kyc: KYC_VERIFIED, config, key, chain, redis, log, now: () => T0 });
   return { key, chain, redis, lines, sponsor, config };
 }
 
@@ -85,7 +84,11 @@ describe('pm_getPaymasterData: a sponsored deploy op', () => {
     const { sponsor, chain } = setup();
     const c = creation(2);
     const sender = chain.deploy(c);
-    const callData = encodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, functionName: 'execute', args: [MEMBER_SBT, 0n, MINT_SELECTOR] });
+    const callData = encodeFunctionData({
+      abi: PQ_ACCOUNT_EXEC_ABI,
+      functionName: 'execute',
+      args: [MEMBER_SBT, 0n, `${MINT_SELECTOR}${sender.slice(2).toLowerCase().padStart(64, '0')}` as Hex],
+    });
     const op = rpcOp({ sender, factory: undefined, factoryData: undefined, callData, nonce: '0x1', callGasLimit: '0x30d40' });
     const ctx = { pqAccount: { factoryData: encodeCreateAccount(c) } };
     expect((await sponsor.sign([op, ENTRY_POINT, CID, ctx], '203.0.113.8')).paymasterData).toMatch(/^0x/);
