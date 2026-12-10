@@ -15,7 +15,7 @@ import { createLogger } from '../src/log.js';
 import { createSponsor, SponsorError } from '../src/sponsor.js';
 import { MAX_BYTES_FIELD, MAX_INIT_CODE_BYTES, MAX_MINT_CALL_DATA_BYTES, MAX_SIGNATURE_BYTES, parseRpcUserOp, wholeOpBytes } from '../src/userop.js';
 import { MAX_LARGE_BODY_BYTES } from '../src/server.js';
-import { baseEnv, CHAIN_ID, creation, ENTRY_POINT, FakeChain, MEMBER_SBT, MINT_SELECTOR, memRedis, rpcOp, testKey } from './helpers.js';
+import { accountOf, baseEnv, CHAIN_ID, creation, ENTRY_POINT, FakeChain, MEMBER_SBT, MINT_SELECTOR, memRedis, rpcOp, testKey, KYC_VERIFIED } from './helpers.js';
 
 const CID = toHex(CHAIN_ID);
 const T0 = Date.UTC(2026, 11, 9, 8, 0, 0);
@@ -24,7 +24,9 @@ const OTHER = '0x3333333333333333333333333333333333333333';
 function call(target: string, inner: Hex): Hex {
   return encodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, functionName: 'execute', args: [target as Hex, 0n, inner] });
 }
-const proofSized = (n: number) => (MINT_SELECTOR + 'ab'.repeat(n)) as Hex;
+/** A member mint to the setup's account (`to` is the first argument; the sponsor requires to == sender). */
+const MINT_TO = `${MINT_SELECTOR}${accountOf(creation(4)).slice(2).toLowerCase().padStart(64, '0')}` as Hex;
+const proofSized = (n: number) => (MINT_TO + 'ab'.repeat(Math.max(0, n - 32))) as Hex;
 
 function setup(env: Record<string, string> = {}) {
   const key = testKey();
@@ -32,7 +34,7 @@ function setup(env: Record<string, string> = {}) {
   const c = creation(4);
   const sender = chain.deploy(c);
   const config = loadConfig(baseEnv({ SPONSOR_MINT_CONTRACT: MEMBER_SBT, ...env }));
-  const sponsor = createSponsor({ config, key, chain, redis: memRedis(), log: createLogger(() => undefined), now: () => T0 });
+  const sponsor = createSponsor({ kyc: KYC_VERIFIED, config, key, chain, redis: memRedis(), log: createLogger(() => undefined), now: () => T0 });
   const op = (callData: Hex) => rpcOp({ sender, factory: undefined, factoryData: undefined, nonce: '0x1', callData, callGasLimit: '0x30d40' });
   const ctx = { pqAccount: { factoryData: encodeCreateAccount(c) } };
   return { sponsor, op, ctx };
@@ -75,14 +77,14 @@ describe('mint-sized callData', () => {
     const n = setup({ SPONSOR_MINT_CONTRACT: '' });
     expect(await outcome(n.sponsor.sign([n.op(call(MEMBER_SBT, proofSized(50_000))), ENTRY_POINT, CID, n.ctx], 'ip'))).toBe('call_data_too_large');
     // small calls are unaffected
-    expect(await outcome(s.sponsor.sign([s.op(call(MEMBER_SBT, MINT_SELECTOR)), ENTRY_POINT, CID, s.ctx], 'ip'))).toBe('ok');
+    expect(await outcome(s.sponsor.sign([s.op(call(MEMBER_SBT, MINT_TO)), ENTRY_POINT, CID, s.ctx], 'ip'))).toBe('ok');
   });
 });
 
 describe('whole-op shape (REVIEWER-C2 item 3)', () => {
   it('refuses callData that only decodes leniently (trailing bytes or a skewed offset)', async () => {
     const { sponsor, op, ctx } = setup();
-    const good = call(MEMBER_SBT, MINT_SELECTOR);
+    const good = call(MEMBER_SBT, MINT_TO);
     expect(await outcome(sponsor.sign([op(`${good}${'00'.repeat(32)}` as Hex), ENTRY_POINT, CID, ctx], 'ip'))).toBe('call_data_not_canonical');
     const skew = (good.slice(0, 2 + 8 + 64 * 2) + (0x80).toString(16).padStart(64, '0') + good.slice(2 + 8 + 64 * 3)) as Hex;
     expect(await outcome(sponsor.sign([op(skew), ENTRY_POINT, CID, ctx], 'ip'))).not.toBe('ok');

@@ -1,5 +1,5 @@
 /**
- * Boot: config -> sponsor key (file) -> PQ-TLS RPC -> boot checks -> listen.
+ * Boot: config -> sponsor key (file) -> identity KYC secret (file) -> PQ-TLS RPC -> boot checks -> listen.
  *
  * Boot refuses (exit 1) when the RPC is on another chain, the factory's implementation is not
  * the pinned PQ_ACCOUNT_IMPLEMENTATION, the paymaster's entry point is not ours, or the
@@ -15,6 +15,7 @@ import { createLogger } from './log.js';
 import { createSponsorServer } from './server.js';
 import { createSponsor } from './sponsor.js';
 import { loadSponsorKey } from './sponsor-key.js';
+import { createKycChecker, loadKycSecret } from './kyc-check.js';
 
 async function main(): Promise<void> {
   const log = createLogger();
@@ -39,7 +40,18 @@ async function main(): Promise<void> {
 
   const redis = new Redis(config.redisUrl, { maxRetriesPerRequest: 1, enableOfflineQueue: false });
   redis.on('error', () => log('warn', 'sponsor.redis_error', {}));
-  const sponsor = createSponsor({ config, key, chain, redis, log });
+  // Owner decision 2026-12-09: member mints are sponsored only after identity's KYC check. The
+  // service secret is a file (never env); loadConfig refused the boot if a mint rule lacks it.
+  const kyc =
+    config.kycStatusUrl && config.kycSecretFile
+      ? createKycChecker({
+          url: config.kycStatusUrl,
+          secret: loadKycSecret(config.kycSecretFile),
+          tls: config.rpcTls,
+          allowPlaintextLocal: config.rpcAllowPlaintextLocal,
+        })
+      : undefined;
+  const sponsor = createSponsor({ config, key, chain, redis, log, ...(kyc ? { kyc } : {}) });
   const server = createSponsorServer({ config, sponsor, chain, key, redis, log });
   server.listen(config.port, () =>
     log('info', 'sponsor.listening', {

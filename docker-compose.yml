@@ -89,6 +89,8 @@ services:
       GATE_ANON_IP_LIMIT_PER_MINUTE: ${GATE_ANON_IP_LIMIT_PER_MINUTE:-20}
       GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE: ${GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE:-20}
       GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE: ${GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE:-10}
+      # STARK-SOAK F5: per-op total gas cap for ops naming our paymaster (< the 30M block limit).
+      GATE_MAX_SPONSORED_OP_GAS: ${GATE_MAX_SPONSORED_OP_GAS:-21000000}
       GATE_ALERT_WEBHOOK_URL: ${GATE_ALERT_WEBHOOK_URL:-}
     expose:
       - "3001"
@@ -132,11 +134,19 @@ services:
       SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI: ${SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI:-}
       SPONSOR_ATTESTOR_MAX_FEE_PER_GAS_WEI: ${SPONSOR_ATTESTOR_MAX_FEE_PER_GAS_WEI:-}
       SPONSOR_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      # Owner decision 2026-12-09: no sponsored member mint unless identity's
+      # GET /membership/kyc-status says the member's KYC passes. The service secret is a FILE
+      # (uid 1000, 0400), never a value here; required when a rule allows member mints.
+      SPONSOR_KYC_STATUS_URL: ${SPONSOR_KYC_STATUS_URL:-}
+      SPONSOR_KYC_STATUS_SECRET_FILE: /run/secrets/kyc-status.secret
+      # STARK-SOAK F5: one sponsored op's total gas (a mint is ~19.3M; block 30M, bundle 25M).
+      SPONSOR_MAX_OP_GAS: ${SPONSOR_MAX_OP_GAS:-21000000}
       # Caddy is the only peer allowed to name the client IP (X-Real-IP): its fixed
       # address on the dedicated sponsor_edge network, nothing else.
       SPONSOR_TRUSTED_PROXIES: ${SPONSOR_TRUSTED_PROXIES:-172.31.250.2/32}
     volumes:
       - ${PAYMASTER_SPONSOR_SEED_HOST_FILE:-/etc/citrate-paymaster-sponsor/sponsor.seed}:/run/secrets/sponsor.seed:ro
+      - ${SPONSOR_KYC_STATUS_SECRET_HOST_FILE:-/etc/citrate-paymaster-sponsor/kyc-status.secret}:/run/secrets/kyc-status.secret:ro
     networks:
       default: {}
       sponsor_edge:

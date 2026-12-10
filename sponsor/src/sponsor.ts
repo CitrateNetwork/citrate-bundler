@@ -7,10 +7,13 @@
  *  3. the op parses (v0.7 unpacked form);                       (-32602)
  *  4. the paymaster is live: not paused, its sponsorPkHash is our key, its entryPoint is ours;
  *  5. the sender is (or the op deploys) a block-0-factory PQAccount;
- *  6. every call is on the allow-list;
+ *  6. every call is on the allow-list; a member mint (0x0c8e0e23) also needs identity's KYC
+ *     verdict "verified" for the member (owner 2026-12-09; kyc-check.ts);
  *  7. maxCost <= min(service cap, on-chain maxCostPerOp), and the deposit stays >= floor + maxCost;
  *  -- the stub stops here (no signature, nothing spent) --
- *  8. per-account rate limit with exponential lockout;
+ *  8. per-account rate limit with exponential lockout; the op's total gas within SPONSOR_MAX_OP_GAS;
+ *     a member mint's execution phase simulated by eth_call (a revert is never sponsored:
+ *     the paymaster would pay for the failed op, STARK-SOAK F4);
  *  9. today's budget reserves maxCost (released on any later failure);
  * 10. the local sponsor digest equals the paymaster's own sponsorDigest(op) (eth_call);
  * 11. sign (ML-DSA-65, ctx citrate-paymaster/v1, verified locally) and return paymasterData.
@@ -19,7 +22,8 @@
  */
 import { decodeFunctionData, encodeFunctionData, getAddress, hexToBytes, isAddressEqual, type Address, type Hex } from 'viem';
 
-import { checkAccountOrigin, isCloneOf, parseCreationContext } from './account-origin.js';
+import { checkAccountOrigin, decodeCreateAccount, isCloneOf, parseCreationContext } from './account-origin.js';
+import { hasMemberMint, memberMintRecipients, type KycChecker } from './kyc-check.js';
 import { checkCalls, PQ_ACCOUNT_EXEC_ABI } from './calldata-policy.js';
 import { type ChainReader, type PaymasterState } from './chain.js';
 import { type SponsorConfig } from './config.js';
@@ -101,6 +105,8 @@ export interface SponsorDeps {
   redis: LimitsRedis;
   log: Logger;
   now?: () => number;
+  /** Identity's membership KYC check; without it every member mint is refused (fail closed). */
+  kyc?: KycChecker;
 }
 
 export interface PaymasterResult {
@@ -188,14 +194,31 @@ export function createSponsor(deps: SponsorDeps) {
     if (state.sponsorPkHash.toLowerCase() !== key.publicKeyHash.toLowerCase()) refuse('sponsor_key_mismatch');
     if (!isAddressEqual(state.entryPoint, config.entryPoint)) refuse('paymaster_entry_point_mismatch');
 
+    const contextCreation = parseCreationContext(context);
     const origin = await checkAccountOrigin(
       { factory: config.factory, implementation: config.implementation, getCode: (a) => chain.getCode(a) },
       op,
-      parseCreationContext(context),
+      contextCreation,
     );
     if (origin) refuse(origin, op.sender);
     const calls = await checkCalls(config.allowRules, op.sender, op.callData, op.factory !== null, isPqAccount);
     if (calls) refuse(calls, op.sender);
+
+    // Owner decision 2026-12-09: no sponsored member mint unless identity says the member's KYC
+    // passes the membership gate. The config was verified against the sender's CREATE2 address
+    // above, so its co-signers are the member's wallets.
+    if (hasMemberMint(op.callData)) {
+      const recipients = memberMintRecipients(op.callData);
+      if (recipients === null) refuse('mint_call_malformed', op.sender);
+      if (recipients.some((to) => !isAddressEqual(to, op.sender))) refuse('mint_recipient_not_sender', op.sender);
+      if (!deps.kyc) refuse('kyc_check_unconfigured', op.sender);
+      const creation = op.factory !== null ? decodeCreateAccount(op.factoryData) : contextCreation;
+      const verdict = await deps.kyc.check(op.sender, creation?.cfg.signerCosigners ?? []);
+      if (verdict !== 'verified') {
+        log('info', 'sponsor.mint_kyc_refused', { sender: op.sender, verdict });
+        refuse(verdict, op.sender);
+      }
+    }
 
     const maxCost = maxCostWei(op, config.pmVerificationGas, config.pmPostOpGas);
     // The attestor account has its own service cap (sized for a mint) under a fee ceiling;
@@ -248,6 +271,35 @@ export function createSponsor(deps: SponsorDeps) {
     };
   }
 
+  /**
+   * Simulate a mint op's execution phase with the op's callGasLimit: a deployed sender as the
+   * EntryPoint's call into it; a first-op deploy as each execute/executeBatch call made FROM the
+   * sender (msg.sender is the same). Any revert, or no answer, refuses.
+   */
+  async function simulateMint(op: RpcUserOp): Promise<void> {
+    const runs: { from: Address; to: Address; data: Hex; gas: bigint; value?: bigint }[] = [];
+    if (op.factory === null) {
+      runs.push({ from: config.entryPoint, to: op.sender, data: op.callData, gas: op.callGasLimit });
+    } else {
+      const d = decodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, data: op.callData });
+      if (d.functionName === 'execute') {
+        runs.push({ from: op.sender, to: d.args[0], value: d.args[1], data: d.args[2], gas: op.callGasLimit });
+      } else {
+        d.args[0].forEach((to, i) => runs.push({ from: op.sender, to, value: d.args[1][i] ?? 0n, data: d.args[2][i] ?? '0x', gas: op.callGasLimit }));
+      }
+    }
+    for (const r of runs) {
+      let v: 'ok' | 'revert';
+      try {
+        v = await chain.simulate(r);
+      } catch {
+        log('error', 'sponsor.mint_simulation_unavailable', { sender: op.sender });
+        refuse('mint_simulation_unavailable', op.sender);
+      }
+      if (v === 'revert') refuse('mint_would_revert', op.sender);
+    }
+  }
+
   /** ERC-7677 stub: the real layout and length with a zero signature, for gas estimation. */
   async function stub(params: unknown, clientIp: string): Promise<PaymasterResult> {
     await precheck(params, clientIp);
@@ -272,6 +324,11 @@ export function createSponsor(deps: SponsorDeps) {
       log('warn', 'sponsor.rate_limited', { bucket: 'account', sender: op.sender, reason: acct.reason });
       throw new SponsorError(ERR_RATE_LIMITED, acct.reason, acct.retryAfterSec);
     }
+    // STARK-SOAK F5: every sponsored op fits one bundle and one block.
+    const opGas = op.verificationGasLimit + op.callGasLimit + op.preVerificationGas + config.pmVerificationGas + config.pmPostOpGas;
+    if (opGas > config.maxOpGas) refuse('op_gas_above_cap', op.sender);
+    // STARK-SOAK F4: a mint whose execution phase reverts would still be paid by the paymaster.
+    if (hasMemberMint(op.callData)) await simulateMint(op);
     const budget = await reserveBudget(redis, maxCost, config.dailyBudgetWei, now());
     if (!budget.ok) refuse(budget.reason, op.sender);
     try {

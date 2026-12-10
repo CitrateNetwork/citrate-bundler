@@ -17,7 +17,7 @@ import { checkCalls, parseAllowRules, PQ_ACCOUNT_EXEC_ABI } from '../src/calldat
 import { ATTESTOR_MIN_OP_GAS, loadConfig } from '../src/config.js';
 import { createLogger } from '../src/log.js';
 import { createSponsor, ERR_RATE_LIMITED, SponsorError } from '../src/sponsor.js';
-import { baseEnv, CHAIN_ID, creation, ENTRY_POINT, FakeChain, MEMBER_SBT, memRedis, rpcOp, testKey } from './helpers.js';
+import { baseEnv, CHAIN_ID, creation, ENTRY_POINT, FakeChain, MEMBER_SBT, memRedis, rpcOp, testKey, KYC_VERIFIED } from './helpers.js';
 
 const MINT_BY_ATTESTOR: Hex = '0xcf0c16a7';
 const T0 = Date.UTC(2026, 11, 9, 8, 0, 0);
@@ -49,7 +49,7 @@ function setup(over: Record<string, string> = {}) {
   });
   const config = loadConfig(env);
   const lines: string[] = [];
-  const sponsor = createSponsor({ config, key, chain, redis: memRedis(), log: createLogger((l) => lines.push(l)), now: () => T0 });
+  const sponsor = createSponsor({ kyc: KYC_VERIFIED, config, key, chain, redis: memRedis(), log: createLogger((l) => lines.push(l)), now: () => T0 });
   const mintOp = (sender: string, c = att, gas = '0x16e360' /* 1.5M */) =>
     rpcOp({
       sender,

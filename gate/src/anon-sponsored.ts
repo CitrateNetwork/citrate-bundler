@@ -540,11 +540,15 @@ export function createAnonGate(deps: AnonGateDeps) {
     }
 
     // C3-2: charge per distinct sponsor approval; drop exact duplicates; cap resends.
+    // REVIEWER-C3 follow-up: the op-seen and approval-seen decisions are each ONE atomic
+    // `SET key 1 EX ttl NX`, so two concurrent copies can never both pass as "first".
     if (approval === null || opKey === null) return { ok: false, reason: 'chain_unavailable', sender };
+    const opSeenKey = OPSEEN_PREFIX + opKey;
+    const approvalKey = APPROVAL_PREFIX + approval;
     try {
-      if ((await redis.get(OPSEEN_PREFIX + opKey)) !== null) return { ok: false, reason: 'duplicate_op', sender };
-      const seen = (await redis.get(APPROVAL_PREFIX + approval)) !== null;
-      if (!seen) {
+      if ((await redis.set(opSeenKey, '1', 'EX', approvalTtl, 'NX')) !== 'OK') return { ok: false, reason: 'duplicate_op', sender };
+      const firstSight = (await redis.set(approvalKey, '1', 'EX', approvalTtl, 'NX')) === 'OK';
+      if (firstSight) {
         const acct = await hitAnonRate(
           redis,
           'account',
@@ -552,14 +556,20 @@ export function createAnonGate(deps: AnonGateDeps) {
           { limit: config.accountLimitPerHour, windowSec: 3600, backoffBaseSec: config.backoffBaseSec, backoffMaxSec: config.backoffMaxSec },
           now(),
         );
-        if (!acct.ok) return { ok: false, reason: 'rate_limited_account', sender, retryAfterSec: acct.retryAfterSec };
-        await redis.set(APPROVAL_PREFIX + approval, '1', 'EX', approvalTtl);
+        if (!acct.ok) {
+          // Not admitted: forget both marks so the member's later attempt is judged afresh.
+          await redis.del(approvalKey);
+          await redis.del(opSeenKey);
+          return { ok: false, reason: 'rate_limited_account', sender, retryAfterSec: acct.retryAfterSec };
+        }
       } else {
         const resends = await redis.incr(RESENDS_PREFIX + approval);
         if (resends === 1) await redis.expire(RESENDS_PREFIX + approval, approvalTtl);
-        if (resends > MAX_APPROVAL_RESENDS) return { ok: false, reason: 'approval_resend_limit', sender };
+        if (resends > MAX_APPROVAL_RESENDS) {
+          await redis.del(opSeenKey);
+          return { ok: false, reason: 'approval_resend_limit', sender };
+        }
       }
-      await redis.set(OPSEEN_PREFIX + opKey, '1', 'EX', approvalTtl);
     } catch {
       return { ok: false, reason: 'limiter_unavailable', sender };
     }

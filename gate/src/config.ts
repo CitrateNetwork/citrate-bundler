@@ -10,6 +10,7 @@
 import { getAddress, isAddress, type Address } from 'viem';
 
 import type { AnonSponsoredConfig } from './anon-sponsored.js';
+import { BLOCK_GAS_LIMIT, DEFAULT_MAX_SPONSORED_OP_GAS } from './inner-sim.js';
 import type { PaymasterKind } from './precheck.js';
 
 export interface GateConfig {
@@ -73,6 +74,11 @@ export interface GateConfig {
    * block-0-factory PQAccounts (anon-sponsored.ts). Undefined = off: every caller needs a key.
    */
   anonSponsored?: AnonSponsoredConfig;
+  /**
+   * GATE_MAX_SPONSORED_OP_GAS (STARK-SOAK F5): the most total gas one op naming our paymaster may
+   * carry (default 21M: a STARK mint is ~19.3M; the block limit is 30M, maxBundleGas 25M).
+   */
+  maxSponsoredOpGas?: bigint;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
@@ -141,6 +147,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     );
   }
 
+  const capRaw = (env.GATE_MAX_SPONSORED_OP_GAS ?? '').trim();
+  const maxSponsoredOpGas = capRaw === '' ? DEFAULT_MAX_SPONSORED_OP_GAS : /^[0-9]{1,9}$/.test(capRaw) ? BigInt(capRaw) : -1n;
+  if (maxSponsoredOpGas < 1_000_000n || maxSponsoredOpGas >= BLOCK_GAS_LIMIT) {
+    throw new Error(
+      `Refusing to start the bundler gate: GATE_MAX_SPONSORED_OP_GAS must be an integer in [1000000, ${BLOCK_GAS_LIMIT - 1n}] (got "${capRaw}")`,
+    );
+  }
   const anonSponsored = loadAnonSponsored(env, {
     paymaster,
     paymasterKind,
@@ -173,6 +186,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     requireApiKey,
     selfServeKeys,
     ...(anonSponsored ? { anonSponsored } : {}),
+    maxSponsoredOpGas,
     ipLimitPerMinute: intEnv(env.GATE_IP_LIMIT_PER_MINUTE, 60),
     keyLimitPerMinute: intEnv(env.GATE_KEY_LIMIT_PER_MINUTE, 600),
     precheckFailOpen: (env.GATE_PRECHECK_FAIL_OPEN ?? 'false') === 'true',

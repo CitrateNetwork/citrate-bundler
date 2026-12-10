@@ -27,7 +27,7 @@ import { createLogger } from '../src/log.js';
 import { createSponsor } from '../src/sponsor.js';
 import { loadSponsorKey } from '../src/sponsor-key.js';
 import { packUserOp, parseRpcUserOp, paymasterHead, type PackedUserOp } from '../src/userop.js';
-import { ALLOW_RULES, memRedis, testConfig } from './helpers.js';
+import { ALLOW_RULES, memRedis, testConfig, KYC_VERIFIED } from './helpers.js';
 
 const env = process.env;
 const run = Boolean(env.SPONSOR_IT_RPC);
@@ -83,7 +83,7 @@ describe.skipIf(!run)('devnet: the deployed Tok1bVerifyingPaymaster accepts what
     const key = loadSponsorKey(config.seedFile);
     expect((await chain.paymasterState()).sponsorPkHash).toBe(key.publicKeyHash.toLowerCase());
 
-    const sponsor = createSponsor({ config, key, chain, redis: memRedis(), log: createLogger(() => {}) });
+    const sponsor = createSponsor({ kyc: KYC_VERIFIED, config, key, chain, redis: memRedis(), log: createLogger(() => {}) });
     const salt = toHex(BigInt(Date.now()), { size: 32 });
     const creation = {
       cfg: {

@@ -9,7 +9,7 @@ import { slice, toHex } from 'viem';
 
 import { createLogger } from '../src/log.js';
 import { createSponsor, SponsorError } from '../src/sponsor.js';
-import { CHAIN_ID, ENTRY_POINT, FakeChain, memRedis, rpcOp, testConfig, testKey } from './helpers.js';
+import { CHAIN_ID, ENTRY_POINT, FakeChain, memRedis, rpcOp, testConfig, testKey, KYC_VERIFIED } from './helpers.js';
 
 const WALL = Date.UTC(2026, 11, 9, 8, 0, 0);
 const CID = toHex(CHAIN_ID);
@@ -18,7 +18,7 @@ function setup(chainTime: bigint | null) {
   const key = testKey();
   const chain = new FakeChain(key);
   chain.chainTime = chainTime;
-  const sponsor = createSponsor({ config: testConfig(), key, chain, redis: memRedis(), log: createLogger(() => {}), now: () => WALL });
+  const sponsor = createSponsor({ kyc: KYC_VERIFIED, config: testConfig(), key, chain, redis: memRedis(), log: createLogger(() => {}), now: () => WALL });
   return { sponsor, chain };
 }
 

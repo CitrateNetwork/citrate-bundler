@@ -27,7 +27,8 @@ export interface AttestorProfile {
   maxCostPerOpWei: bigint;
   maxFeePerGasWei: bigint;
 }
-import { type PqTlsMode } from './chain.js';
+import { isPrivateHost, type PqTlsMode } from './chain.js';
+import { MEMBER_MINT_SELECTOR } from './kyc-check.js';
 
 export interface SponsorConfig {
   production: boolean;
@@ -59,6 +60,18 @@ export interface SponsorConfig {
   stateCacheMs: number;
   /** MemberSBTv2 (SPONSOR_MINT_CONTRACT): the only target whose mint callData may exceed 16 KiB. */
   mintContract: Address | null;
+  /**
+   * Owner decision 2026-12-09: identity's GET /membership/kyc-status (kyc-check.ts) and the FILE
+   * holding the sponsor's service secret for it. Required when any rule allows member mints.
+   */
+  kycStatusUrl: string | null;
+  kycSecretFile: string | null;
+  /**
+   * SPONSOR_MAX_OP_GAS (STARK-SOAK F5): the most total gas (verification + call +
+   * preVerification + paymaster gas) one sponsored op may carry. Default 21M: a STARK mint is
+   * ~19.3M; the producer block limit is 30M and maxBundleGas 25M.
+   */
+  maxOpGas: bigint;
   /** Set only with SPONSOR_ATTESTOR_ACCOUNT; its own limit and cap, everyone else the global ones. */
   attestor: AttestorProfile | null;
 }
@@ -158,7 +171,28 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
     stateCacheMs: int('SPONSOR_STATE_CACHE_MS', 15_000, 0, 300_000),
     attestor: null,
     mintContract: (env.SPONSOR_MINT_CONTRACT ?? '').trim() ? addr('SPONSOR_MINT_CONTRACT') : null,
+    kycStatusUrl: (env.SPONSOR_KYC_STATUS_URL ?? '').trim() || null,
+    kycSecretFile: (env.SPONSOR_KYC_STATUS_SECRET_FILE ?? '').trim() || null,
+    maxOpGas: BigInt(int('SPONSOR_MAX_OP_GAS', 21_000_000, 1_000_000, 29_999_999)),
   };
+  // Owner decision 2026-12-09: a member mint is sponsored only after identity's KYC check, so a
+  // rule that allows member mints needs the check configured (every environment: fail closed).
+  const mintAllowed = allowRules.some((r) => (r.selectors ?? []).some((s) => s.toLowerCase() === MEMBER_MINT_SELECTOR));
+  if (mintAllowed) {
+    if (!cfg.kycStatusUrl) errors.push('SPONSOR_KYC_STATUS_URL is required when a rule allows member mints (0x0c8e0e23)');
+    if (!cfg.kycSecretFile) errors.push('SPONSOR_KYC_STATUS_SECRET_FILE is required when a rule allows member mints (0x0c8e0e23)');
+  }
+  if (cfg.kycStatusUrl) {
+    let u: URL | null = null;
+    try {
+      u = new URL(cfg.kycStatusUrl);
+    } catch {
+      errors.push('SPONSOR_KYC_STATUS_URL must be a URL');
+    }
+    if (u && u.protocol !== 'https:' && !(u.protocol === 'http:' && !production && rpcAllowPlaintextLocal && isPrivateHost(u.hostname))) {
+      errors.push('SPONSOR_KYC_STATUS_URL must be https (plain http only for a local devnet, never in production)');
+    }
+  }
   const attRaw = (env.SPONSOR_ATTESTOR_ACCOUNT ?? '').trim();
   if (attRaw) {
     const account = addr('SPONSOR_ATTESTOR_ACCOUNT');
