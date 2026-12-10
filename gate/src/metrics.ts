@@ -90,6 +90,7 @@ export function createGateMetrics(): Metrics {
   m.describe('bundler_gate_unauthorized_total', 'Requests rejected for a missing/invalid API key');
   m.describe('bundler_gate_anon_admitted_total', 'Keyless requests admitted by the sponsored block-0 PQAccount rule, by method and kind');
   m.describe('bundler_gate_anon_refused_total', 'Keyless requests refused by the sponsored block-0 PQAccount rule, by reason');
+  m.describe('bundler_gate_sponsored_op_rejects_total', 'Sponsored ops dropped before the bundler (gas cap, inner-call revert, no simulation), by reason');
   m.describe('bundler_gate_precheck_rejects_total', 'UserOps rejected by the paymaster pre-check');
   m.describe('bundler_gate_upstream_errors_total', 'Upstream bundler transport failures');
   m.describe('bundler_gate_paymaster_deposit_salt', "CitratePaymaster's EntryPoint deposit (SALT, milli-SALT resolution)");

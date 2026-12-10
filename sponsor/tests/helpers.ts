@@ -12,6 +12,7 @@ import { cloneRuntime, encodeCreateAccount, MODE_HYBRID, predictAccount, type Ac
 import { type ChainReader, type PaymasterState } from '../src/chain.js';
 import { loadConfig, type SponsorConfig } from '../src/config.js';
 import { type LimitsRedis } from '../src/limits.js';
+import { type KycChecker } from '../src/kyc-check.js';
 import { type Logger } from '../src/log.js';
 import { sponsorDigest } from '../src/paymaster.js';
 import { sponsorKeyFromSeed, type SponsorKey } from '../src/sponsor-key.js';
@@ -108,6 +109,8 @@ export function baseEnv(over: Record<string, string | undefined> = {}): Record<s
     SPONSOR_MAX_COST_PER_OP_WEI: (10n ** 16n).toString(),
     SPONSOR_REDIS_URL: 'redis://localhost:6379',
     SPONSOR_STATE_CACHE_MS: '0',
+    SPONSOR_KYC_STATUS_URL: 'https://auth.example.invalid/membership/kyc-status',
+    SPONSOR_KYC_STATUS_SECRET_FILE: '/run/secrets/kyc-status.secret',
     ...over,
   };
 }
@@ -117,8 +120,19 @@ export function testConfig(over: Record<string, string | undefined> = {}): Spons
 }
 
 /** In-memory chain double: code map + paymaster state, digest computed like the contract. */
+/** Identity's KYC check answering "verified" for everyone (tests that are not about KYC). */
+export const KYC_VERIFIED: KycChecker = { check: async () => 'verified' };
+
 export class FakeChain implements ChainReader {
   code = new Map<string, Hex>();
+  /** Execution-phase simulation (STARK-SOAK F4): 'revert' answers revert; 'down' throws. */
+  sim: 'ok' | 'revert' | 'down' = 'ok';
+  simulated: { from: Address; to: Address; data: Hex; gas: bigint; value?: bigint }[] = [];
+  async simulate(call: { from: Address; to: Address; data: Hex; gas: bigint; value?: bigint }): Promise<'ok' | 'revert'> {
+    this.simulated.push(call);
+    if (this.sim === 'down') throw new Error('eth_call from a contract account is not allowed');
+    return this.sim;
+  }
   state: PaymasterState;
   calls = 0;
   failState = false;

@@ -11,7 +11,7 @@ import { createRpc, isPrivateHost, RpcError } from '../src/chain.js';
 import { createLogger } from '../src/log.js';
 import { createSponsorServer } from '../src/server.js';
 import { createSponsor } from '../src/sponsor.js';
-import { CHAIN_ID, ENTRY_POINT, FakeChain, memRedis, rpcOp, testConfig, testKey } from './helpers.js';
+import { CHAIN_ID, ENTRY_POINT, FakeChain, memRedis, rpcOp, testConfig, testKey, KYC_VERIFIED } from './helpers.js';
 
 function startSponsor(envOver: Record<string, string> = {}) {
   const key = testKey();
@@ -19,7 +19,7 @@ function startSponsor(envOver: Record<string, string> = {}) {
   const redis = memRedis();
   const config = testConfig({ SPONSOR_TRUSTED_PROXIES: '127.0.0.1', SPONSOR_IP_LIMIT_PER_MINUTE: '2', ...envOver });
   const log = createLogger(() => {});
-  const sponsor = createSponsor({ config, key, chain, redis, log });
+  const sponsor = createSponsor({ kyc: KYC_VERIFIED, config, key, chain, redis, log });
   const server = createSponsorServer({ config, sponsor, chain, key, redis, log });
   return new Promise<{ url: string; chain: FakeChain; close(): void }>((resolve) => {
     server.listen(0, '127.0.0.1', () => {

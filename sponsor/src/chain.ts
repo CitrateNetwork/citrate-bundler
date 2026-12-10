@@ -169,6 +169,11 @@ export interface ChainReader {
   paymasterState(): Promise<PaymasterState>;
   factoryImplementation(): Promise<Address>;
   sponsorDigest(op: PackedUserOp): Promise<Hex>;
+  /**
+   * eth_call of one execution-phase call (STARK-SOAK F4): 'ok', or 'revert' when the node says the
+   * call reverts; throws RpcError when the node cannot answer (e.g. EIP-3607 before chain#646).
+   */
+  simulate(call: { from: Address; to: Address; data: Hex; gas: bigint; value?: bigint }): Promise<'ok' | 'revert'>;
 }
 
 export function createChainReader(
@@ -213,6 +218,24 @@ export function createChainReader(
     },
     async factoryImplementation() {
       return getAddress(await call<Address>(addrs.factory, FACTORY_VIEW_ABI, 'implementation'));
+    },
+    async simulate(call) {
+      try {
+        await rpc('eth_call', [
+          {
+            from: call.from,
+            to: call.to,
+            data: call.data,
+            gas: `0x${call.gas.toString(16)}`,
+            ...(call.value ? { value: `0x${call.value.toString(16)}` } : {}),
+          },
+          'latest',
+        ]);
+        return 'ok';
+      } catch (e) {
+        if (e instanceof RpcError && /revert/i.test(e.message)) return 'revert';
+        throw e;
+      }
     },
     async sponsorDigest(op) {
       const v = await call<Hex>(addrs.paymaster, PAYMASTER_ABI, 'sponsorDigest', [op]);

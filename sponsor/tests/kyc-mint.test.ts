@@ -141,9 +141,21 @@ describe('membership mint sponsorship asks identity for the member\'s KYC', () =
     const callData = encodeFunctionData({
       abi: PQ_ACCOUNT_EXEC_ABI,
       functionName: 'executeBatch',
-      args: [[a, MEMBER_SBT], [0n, 0n], [ROTATE, `${MINT_SELECTOR}${'00'.repeat(32)}`]],
+      args: [[a, MEMBER_SBT], [0n, 0n], [ROTATE, `${MINT_SELECTOR}${a.slice(2).toLowerCase().padStart(64, '0')}`]],
     });
     expect(await refusal(sponsor.sign([rpcOp({ callData, callGasLimit: '0x30d40' }), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('kyc_expired');
+  });
+
+  it('a verified member cannot carry a mint TO another account (the KYC check is about the sender)', async () => {
+    const { sponsor } = setup();
+    const a = accountOf(creation());
+    answer(a, 200, { account: a, status: 'verified' });
+    const other = accountOf(creation(7));
+    const op = rpcOp({ callData: mintCall(other), callGasLimit: '0x30d40' });
+    expect(await refusal(sponsor.sign([op, ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('mint_recipient_not_sender');
+    const bare = encodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, functionName: 'execute', args: [MEMBER_SBT, 0n, MINT_SELECTOR] });
+    expect(await refusal(sponsor.sign([rpcOp({ callData: bare, callGasLimit: '0x30d40' }), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('mint_call_malformed');
+    expect(seen).toHaveLength(0);
   });
 
   it('leaves non-mint ops alone: identity is not asked, even when it is down', async () => {
@@ -249,8 +261,9 @@ describe('STARK-SOAK F4/F5: mint simulation before signing, per-op gas cap', () 
 
   it('caps every sponsored op at SPONSOR_MAX_OP_GAS (default 21M: one mint per bundle and block)', async () => {
     const { sponsor } = setup();
-    // 500k verification + 100k pre-verification + 150k paymaster + 20.3M call = 21.05M
-    expect(await refusal(sponsor.sign([rpcOp({ callGasLimit: toHex(20_300_000) }), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('op_gas_above_cap');
+    // 500k verification + 100k pre-verification + 150k paymaster + 20.3M call = 21.05M (fee 1 wei/gas,
+    // so the wei cost cap is not what refuses it)
+    expect(await refusal(sponsor.sign([rpcOp({ callGasLimit: toHex(20_300_000), maxFeePerGas: '0x1', maxPriorityFeePerGas: '0x1' }), ENTRY_POINT, CID, {}], '203.0.113.7'))).toBe('op_gas_above_cap');
     expect(testConfig().maxOpGas).toBe(21_000_000n);
     expect(() => testConfig({ SPONSOR_MAX_OP_GAS: '30000000' })).toThrow(/SPONSOR_MAX_OP_GAS/);
   });
