@@ -16,9 +16,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import RedisMock from 'ioredis-mock';
+import { Redis } from 'ioredis';
 import {
   decodeFunctionData,
   encodeAbiParameters,
+  encodeFunctionData,
   getAddress,
   keccak256,
   pad,
@@ -79,6 +81,10 @@ let chainDown = false;
 let validUntilOffset = 600;
 let pkHashOnChain: Hex = SPONSOR_PK_HASH;
 const paymasterCalls: { from?: string; maxCost: bigint }[] = [];
+const MEMBER_SBT = getAddress('0x5b70000000000000000000000000000000000001');
+let simRevert = false;
+let simDown = false;
+const simCalls: { from?: string; to: string; gas?: string }[] = [];
 
 const SEL_IMPLEMENTATION = toFunctionSelector('implementation()');
 const SEL_SPONSOR_PK_HASH = toFunctionSelector('sponsorPkHash()');
@@ -97,6 +103,13 @@ function chainAnswer(method: string, params: unknown[]): { result?: unknown; err
     return { result: pad(factoryImpl.toLowerCase() as Hex, { size: 32 }) };
   }
   if (call.data.startsWith(SEL_BALANCE_OF)) return { result: pad(toHex(10n ** 18n), { size: 32 }) };
+  // Execution-phase simulation (STARK-SOAK F4): a first-op deploy's inner call to MEMBER_SBT from
+  // the sender, or the EntryPoint's call into a deployed sender.
+  if (to === MEMBER_SBT.toLowerCase() || (call.from?.toLowerCase() === ENTRY_POINT.toLowerCase() && to !== PAYMASTER.toLowerCase())) {
+    simCalls.push({ from: call.from?.toLowerCase(), to, gas: (call as { gas?: string }).gas });
+    if (simDown) return { error: { code: -32000, message: 'eth_call from a contract account is not allowed (EIP-3607)' } };
+    return simRevert ? { error: { code: 3, message: 'execution reverted: NullifierUsed(bytes)' } } : { result: '0x' };
+  }
   if (to !== PAYMASTER.toLowerCase()) return { error: { code: 3, message: 'execution reverted' } };
   if (call.data === SEL_SPONSOR_PK_HASH) return { result: pkHashOnChain };
   if (call.data === SEL_PAUSED) return { result: pad(toHex(pmPaused ? 1 : 0), { size: 32 }) };
@@ -271,6 +284,9 @@ beforeEach(async () => {
   paymasterCalls.length = 0;
   upstreamMethods.length = 0;
   upstreamSendError = false;
+  simRevert = false;
+  simDown = false;
+  simCalls.length = 0;
   await startGate(anonConfig());
 });
 
@@ -676,5 +692,161 @@ describe('REVIEWER-C3 on #23', () => {
     const r = await send(deployOp(72), h('2001:0db8:0001:0002:abcd:0:0:7'));
     expect(r.error?.message).toMatch(/per-IP/);
     expect((await send(deployOp(73), h('2001:db8:1:3::1'))).error).toBeUndefined();
+  });
+});
+
+const MINT_DATA = `0x0c8e0e23${'00'.repeat(96)}`;
+const execMint = (): Hex => encodeFunctionData({ abi: EXEC_ABI_T, functionName: 'execute', args: [MEMBER_SBT, 0n, MINT_DATA as Hex] });
+const EXEC_ABI_T = [
+  { type: 'function', name: 'execute', stateMutability: 'nonpayable', inputs: [{ name: 'dest', type: 'address' }, { name: 'value', type: 'uint256' }, { name: 'data', type: 'bytes' }], outputs: [] },
+] as const;
+
+describe('REVIEWER-C3 follow-up: atomic first-sight decisions', () => {
+  /**
+   * ioredis-mock answers each command in order, so a check-then-set pair rarely interleaves across
+   * requests. Real Redis round trips do. This wrapper adds a few ms to every command (as a network
+   * hop does), which makes "GET, then SET" race deterministically; one atomic SET NX cannot.
+   */
+  function slowRedis(inner: InstanceType<typeof RedisMock>): InstanceType<typeof RedisMock> {
+    return new Proxy(inner, {
+      get(t, p) {
+        const v = (t as unknown as Record<string | symbol, unknown>)[p];
+        if (typeof v !== 'function') return v;
+        return async (...args: unknown[]) => {
+          await new Promise((r) => setTimeout(r, 3));
+          return (v as (...a: unknown[]) => unknown).apply(t, args);
+        };
+      },
+    });
+  }
+
+  it('concurrent copies of one op over a Redis with round-trip latency: exactly one reaches the bundler', async () => {
+    redis = slowRedis(redis);
+    await startGate(anonConfig());
+    const op = deployOp(83);
+    const outs = await Promise.all(Array.from({ length: 6 }, () => send(op)));
+    expect(outs.filter((o) => o.error === undefined).length).toBe(1);
+    expect(upstreamMethods.filter((m) => m === 'eth_sendUserOperation').length).toBe(1);
+  });
+
+  it('concurrent resends of one approval over a Redis with latency charge the member once', async () => {
+    redis = slowRedis(redis);
+    await startGate(anonConfig({ anonSponsored: { ...anonConfig().anonSponsored!, accountLimitPerHour: 1 } }));
+    const op = deployOp(84);
+    await Promise.all([0, 1, 2, 3].map((i) => send({ ...op, signature: toHex(6000 + i, { size: 4 }) })));
+    const buckets = await redis.keys(`bundler:anon:rl:account:${accountOf(creation(84)).toLowerCase()}:*`);
+    expect(buckets.length).toBe(1);
+    expect(await redis.get(buckets[0]!)).toBe('1');
+  });
+
+  it('concurrent copies of one op: exactly one reaches the bundler', async () => {
+    const op = deployOp(80);
+    const outs = await Promise.all(Array.from({ length: 6 }, () => send(op)));
+    expect(outs.filter((o) => o.error === undefined).length).toBe(1);
+    expect(outs.filter((o) => /duplicate_op/.test(o.error?.message ?? '')).length).toBe(5);
+    expect(upstreamMethods.filter((m) => m === 'eth_sendUserOperation').length).toBe(1);
+  });
+
+  it('concurrent resends of one approval charge the member exactly once', async () => {
+    await startGate(anonConfig({ anonSponsored: { ...anonConfig().anonSponsored!, accountLimitPerHour: 1 } }));
+    const op = deployOp(81);
+    await Promise.all([0, 1, 2].map((i) => send({ ...op, signature: toHex(5000 + i, { size: 4 }) })));
+    const buckets = await redis.keys(`bundler:anon:rl:account:${accountOf(creation(81)).toLowerCase()}:*`);
+    expect(buckets.length).toBe(1);
+    expect(await redis.get(buckets[0]!)).toBe('1');
+  });
+
+  // A real Redis, when the host offers one (GATE_TEST_REDIS_URL); CI has none and skips it.
+  const realUrl = process.env.GATE_TEST_REDIS_URL;
+  it.skipIf(!realUrl)('against a real Redis: concurrent copies of one op, exactly one forwarded', async () => {
+    const real = new Redis(realUrl!, { db: 15 });
+    await real.flushdb();
+    redis = real as never;
+    await startGate(anonConfig());
+    const op = deployOp(82);
+    const outs = await Promise.all(Array.from({ length: 8 }, () => send(op)));
+    expect(outs.filter((o) => o.error === undefined).length).toBe(1);
+    expect(upstreamMethods.filter((m) => m === 'eth_sendUserOperation').length).toBe(1);
+    await real.flushdb();
+    real.disconnect();
+  });
+});
+
+describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
+  it('drops a sponsored first-op mint whose inner call reverts, simulated from the sender with the op callGasLimit', async () => {
+    simRevert = true;
+    const r = await send(deployOp(90, { callData: execMint(), callGasLimit: '0x1312d00' }));
+    expect(r.error?.code).toBe(-32521);
+    expect(r.error?.message).toMatch(/NullifierUsed/);
+    expect(upstreamMethods).toEqual([]);
+    expect(simCalls.at(-1)).toEqual({ from: accountOf(creation(90)).toLowerCase(), to: MEMBER_SBT.toLowerCase(), gas: '0x1312d00' });
+    expect(metric('bundler_gate_sponsored_op_rejects_total').join()).toMatch(/reason="inner_revert"/);
+  });
+
+  it('a dropped op can be sent again once it would succeed (the duplicate mark is released)', async () => {
+    simRevert = true;
+    const op = deployOp(91, { callData: execMint(), callGasLimit: '0x1312d00' });
+    await send(op);
+    simRevert = false;
+    expect((await send(op)).error).toBeUndefined();
+  });
+
+  it('a deployed sender is simulated as the EntryPoint\'s call into it', async () => {
+    const a = accountOf(creation(92));
+    code.set(a.toLowerCase(), cloneRuntime(IMPL));
+    const r = await send(accountOp(92, { callData: execMint(), callGasLimit: '0x186a0' }), { 'x-citrate-pq-account-creation': encodeCreateAccount(creation(92)) });
+    expect(r.error).toBeUndefined();
+    expect(simCalls.at(-1)).toEqual({ from: ENTRY_POINT.toLowerCase(), to: a.toLowerCase(), gas: '0x186a0' });
+  });
+
+  it('keyless: no simulation (node refuses eth_call from a contract, G-19) = refused', async () => {
+    simDown = true;
+    const a = accountOf(creation(93));
+    code.set(a.toLowerCase(), cloneRuntime(IMPL));
+    const r = await send(accountOp(93, { callData: execMint(), callGasLimit: '0x186a0' }), { 'x-citrate-pq-account-creation': encodeCreateAccount(creation(93)) });
+    expect(r.error?.message).toMatch(/simulation_unavailable/);
+    expect(upstreamMethods).toEqual([]);
+  });
+
+  it('keyed: an inner revert is dropped; no simulation is relayed with a metric', async () => {
+    const key = await mintApiKey(redis as never, 'op');
+    const a = accountOf(creation(94));
+    code.set(a.toLowerCase(), cloneRuntime(IMPL));
+    simRevert = true;
+    const r1 = await send(accountOp(94, { callData: execMint(), callGasLimit: '0x186a0' }), { authorization: `Bearer ${key}` });
+    expect(r1.error?.code).toBe(-32521);
+    simRevert = false;
+    simDown = true;
+    const r2 = await send(accountOp(94, { callData: execMint(), callGasLimit: '0x186a1' }), { authorization: `Bearer ${key}` });
+    expect(r2.error).toBeUndefined();
+    expect(metric('bundler_gate_sponsored_op_rejects_total').join()).toMatch(/simulation_unavailable_keyed_passed/);
+  });
+
+  it('caps a sponsored op\'s total gas at 21M by default (one mint per bundle and block)', async () => {
+    const key = await mintApiKey(redis as never, 'op2');
+    // 0x7a120 + 0x1312d00 + 0x186a0 + 0x30d40 = 500k + 20M + 100k + 200k = 20.8M: under
+    expect((await send(deployOp(95, { callGasLimit: '0x1312d00' }), { authorization: `Bearer ${key}` })).error).toBeUndefined();
+    // 21.3M: over
+    const r = await send(deployOp(96, { callGasLimit: '0x1343cc0' }), { authorization: `Bearer ${key}` });
+    expect(r.error?.code).toBe(-32602);
+    expect(r.error?.message).toMatch(/per-op cap 21000000/);
+  });
+
+  it('boot refuses a per-op cap at or above the 30M block limit', () => {
+    const base = { GATE_REDIS_URL: 'redis://r' };
+    expect(loadConfig(base).maxSponsoredOpGas).toBe(21_000_000n);
+    expect(() => loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: '30000000' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS/);
+    expect(() => loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: 'lots' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS/);
+    expect(loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: '25000000' }).maxSponsoredOpGas).toBe(25_000_000n);
+  });
+
+  it('the generated bundler config fits one capped op per bundle, under the block limit', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const sh = readFileSync(join(here, '..', '..', 'scripts', 'citrate-bundler-entrypoint.sh'), 'utf8');
+    const m = /"maxBundleGas": (\d+)/.exec(sh);
+    expect(m).not.toBeNull();
+    const bundle = BigInt(m![1]!);
+    expect(bundle).toBeGreaterThanOrEqual(21_000_000n + 1_000_000n);
+    expect(bundle).toBeLessThan(30_000_000n);
   });
 });
