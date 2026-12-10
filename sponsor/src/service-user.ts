@@ -10,7 +10,8 @@
  */
 export const SHARED_UIDS: readonly number[] = [0, 1000];
 
-export function assertServiceUser(uid: number | undefined = process.getuid?.()): void {
+/** `uid` is explicit (main passes process.getuid?.()): an unknown uid must refuse, never default. */
+export function assertServiceUser(uid: number | undefined): void {
   if (uid === undefined || SHARED_UIDS.includes(uid)) {
     throw new Error(
       `the sponsor must run as its own system user (citrate-sponsor), not uid ${uid ?? 'unknown'}: set SPONSOR_UID / SPONSOR_GID (CUT-339)`,

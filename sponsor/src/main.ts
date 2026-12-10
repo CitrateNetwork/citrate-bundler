@@ -21,7 +21,7 @@ import { createKycChecker, loadKycSecret } from './kyc-check.js';
 async function main(): Promise<void> {
   const log = createLogger();
   // CUT-339: never as root or as the gate/bundler uid; before any key file is opened.
-  assertServiceUser();
+  assertServiceUser(process.getuid?.());
   const config = loadConfig(process.env);
   const key = loadSponsorKey(config.seedFile);
   const rpc = createRpc({ url: config.rpcUrl, tls: config.rpcTls, allowPlaintextLocal: config.rpcAllowPlaintextLocal });
