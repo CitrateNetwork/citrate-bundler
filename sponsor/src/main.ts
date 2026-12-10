@@ -1,5 +1,5 @@
 /**
- * Boot: config -> sponsor key (file) -> identity KYC secret (file) -> PQ-TLS RPC -> boot checks -> listen.
+ * Boot: own system user (CUT-339) -> config -> sponsor key (file) -> identity KYC secret (file) -> PQ-TLS RPC -> boot checks -> listen.
  *
  * Boot refuses (exit 1) when the RPC is on another chain, the factory's implementation is not
  * the pinned PQ_ACCOUNT_IMPLEMENTATION, the paymaster's entry point is not ours, or the
@@ -15,10 +15,13 @@ import { createLogger } from './log.js';
 import { createSponsorServer } from './server.js';
 import { createSponsor } from './sponsor.js';
 import { loadSponsorKey } from './sponsor-key.js';
+import { assertServiceUser } from './service-user.js';
 import { createKycChecker, loadKycSecret } from './kyc-check.js';
 
 async function main(): Promise<void> {
   const log = createLogger();
+  // CUT-339: never as root or as the gate/bundler uid; before any key file is opened.
+  assertServiceUser(process.getuid?.());
   const config = loadConfig(process.env);
   const key = loadSponsorKey(config.seedFile);
   const rpc = createRpc({ url: config.rpcUrl, tls: config.rpcTls, allowPlaintextLocal: config.rpcAllowPlaintextLocal });

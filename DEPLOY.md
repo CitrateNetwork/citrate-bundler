@@ -255,17 +255,28 @@ never key material.
 
 Go-day steps (OWNER; live host change):
 
+The sponsor runs as its OWN system user, `citrate-sponsor` (CUT-339, owner 2026-12-09): never the
+image `node` user (uid 1000, shared with the gate and the bundler) nor root. It owns the two key
+files (mode 0400), so no other container uid can read them; the sponsor refuses to start as uid 0
+or 1000, and its key loaders refuse any file it does not own.
+
 ```bash
-# 1. the seed file (64 hex chars, uid 1000, mode 0400); never in .env or argv
+# 0. the sponsor's own system user (once), and its uid/gid in .env (compose `user:`; unset = the
+#    sponsor container does not start)
+ssh citrate-bundler 'useradd --system --no-create-home --shell /usr/sbin/nologin citrate-sponsor; \
+  echo "SPONSOR_UID=$(id -u citrate-sponsor)" >> /opt/citrate-bundler/.env; \
+  echo "SPONSOR_GID=$(id -g citrate-sponsor)" >> /opt/citrate-bundler/.env'
+# 1. the seed file (64 hex chars, owner citrate-sponsor, mode 0400); never in .env or argv
 op read "op://citrate-soak/<item id>/ml_dsa_65_seed" | ssh citrate-bundler \
-  'umask 077; install -d -m 700 -o 1000 -g 1000 /etc/citrate-paymaster-sponsor; \
+  'umask 077; install -d -m 700 -o citrate-sponsor -g citrate-sponsor /etc/citrate-paymaster-sponsor; \
    cat > /etc/citrate-paymaster-sponsor/sponsor.seed; \
-   chown 1000:1000 /etc/citrate-paymaster-sponsor/sponsor.seed; chmod 400 /etc/citrate-paymaster-sponsor/sponsor.seed'
+   chown citrate-sponsor:citrate-sponsor /etc/citrate-paymaster-sponsor/sponsor.seed; chmod 400 /etc/citrate-paymaster-sponsor/sponsor.seed'
 # 2. fill the "TOK1B paymaster sponsorship service" block of .env from the book
 # 3. start it; boot refuses unless the RPC chain id, the factory implementation,
 #    the paymaster entry point and the paymaster sponsorPkHash all match
 docker compose --profile sponsor up -d --build sponsor caddy
 curl -s https://bundler.citrate.ai/paymaster/healthz   # "status":"ok","keyMatches":true
+docker compose --profile sponsor exec -T sponsor id -u   # the uid of citrate-sponsor, not 1000
 ```
 
 Optional `SPONSOR_MAX_CHAIN_CLOCK_DRIFT_SEC` (seconds, unset = off): the sponsor signs windows
@@ -373,7 +384,7 @@ Go-day steps (OWNER; with the identity deploy that carries `/membership/kyc-stat
 # 1. one secret, two places, never in argv or env:
 op read "op://<vault>/<item id>/secret" | ssh citrate-bundler \
   'umask 077; cat > /etc/citrate-paymaster-sponsor/kyc-status.secret; \
-   chown 1000:1000 /etc/citrate-paymaster-sponsor/kyc-status.secret; chmod 400 /etc/citrate-paymaster-sponsor/kyc-status.secret'
+   chown citrate-sponsor:citrate-sponsor /etc/citrate-paymaster-sponsor/kyc-status.secret; chmod 400 /etc/citrate-paymaster-sponsor/kyc-status.secret'
 #    identity: MEMBERSHIP_KYC_STATUS_SECRETS=paymaster-sponsor:<the same secret> (op:// reference in its env template)
 # 2. .env: SPONSOR_KYC_STATUS_URL=https://auth.citrate.ai/membership/kyc-status, SPONSOR_MAX_OP_GAS=21000000,
 #    GATE_MAX_SPONSORED_OP_GAS=21000000
