@@ -76,7 +76,8 @@ export interface GateConfig {
   anonSponsored?: AnonSponsoredConfig;
   /**
    * GATE_MAX_SPONSORED_OP_GAS (STARK-SOAK F5): the most total gas one op naming our paymaster may
-   * carry (default 21M: a STARK mint is ~19.3M; the block limit is 30M, maxBundleGas 25M).
+   * carry (default 24M, lead 2026-12-10: a STARK mint uses ~19.97M and is declared at ~22M with
+   * Core's estimate margins; the block limit is 30M, maxBundleGas 25M).
    */
   maxSponsoredOpGas?: bigint;
 }

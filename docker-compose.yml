@@ -89,8 +89,8 @@ services:
       GATE_ANON_IP_LIMIT_PER_MINUTE: ${GATE_ANON_IP_LIMIT_PER_MINUTE:-20}
       GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE: ${GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE:-20}
       GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE: ${GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE:-10}
-      # STARK-SOAK F5: per-op total gas cap for ops naming our paymaster (< the 30M block limit).
-      GATE_MAX_SPONSORED_OP_GAS: ${GATE_MAX_SPONSORED_OP_GAS:-21000000}
+      # STARK-SOAK F5 / lead 2026-12-10: per-op total gas cap for ops naming our paymaster (24M; < the 30M block limit).
+      GATE_MAX_SPONSORED_OP_GAS: ${GATE_MAX_SPONSORED_OP_GAS:-24000000}
       GATE_ALERT_WEBHOOK_URL: ${GATE_ALERT_WEBHOOK_URL:-}
     expose:
       - "3001"
@@ -144,8 +144,8 @@ services:
       # (owned by citrate-sponsor, 0400), never a value here; required when a rule allows member mints.
       SPONSOR_KYC_STATUS_URL: ${SPONSOR_KYC_STATUS_URL:-}
       SPONSOR_KYC_STATUS_SECRET_FILE: /run/secrets/kyc-status.secret
-      # STARK-SOAK F5: one sponsored op's total gas (a mint is ~19.3M; block 30M, bundle 25M).
-      SPONSOR_MAX_OP_GAS: ${SPONSOR_MAX_OP_GAS:-21000000}
+      # STARK-SOAK F5 / lead 2026-12-10: one sponsored op's total gas (a mint uses ~19.97M, declared ~22M; block 30M, bundle 25M).
+      SPONSOR_MAX_OP_GAS: ${SPONSOR_MAX_OP_GAS:-24000000}
       # Caddy is the only peer allowed to name the client IP (X-Real-IP): its fixed
       # address on the dedicated sponsor_edge network, nothing else.
       SPONSOR_TRUSTED_PROXIES: ${SPONSOR_TRUSTED_PROXIES:-172.31.250.2/32}
