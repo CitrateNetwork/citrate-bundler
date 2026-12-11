@@ -7,13 +7,14 @@
  *  3. the op parses (v0.7 unpacked form);                       (-32602)
  *  4. the paymaster is live: not paused, its sponsorPkHash is our key, its entryPoint is ours;
  *  5. the sender is (or the op deploys) a block-0-factory PQAccount;
- *  6. every call is on the allow-list; a member mint (0x0c8e0e23) also needs identity's KYC
- *     verdict "verified" for the member (owner 2026-12-09; kyc-check.ts);
+ *  6. every call is on the allow-list; a member mint (0x0c8e0e23), and any call under a
+ *     `members` rule (PQ-SEND: member WorkMarket join/withdraw), also needs identity's KYC
+ *     verdict "verified" for the sender (owner 2026-12-09; kyc-check.ts);
  *  7. maxCost <= min(service cap, on-chain maxCostPerOp), and the deposit stays >= floor + maxCost;
  *  -- the stub stops here (no signature, nothing spent) --
  *  8. per-account rate limit with exponential lockout; the op's total gas within SPONSOR_MAX_OP_GAS;
- *     a member mint's execution phase simulated by eth_call (a revert is never sponsored:
- *     the paymaster would pay for the failed op, STARK-SOAK F4);
+ *     a member mint's, or a `members` rule call's, execution phase simulated by eth_call (a revert
+ *     is never sponsored: the paymaster would pay for the failed op, STARK-SOAK F4);
  *  9. today's budget reserves maxCost (released on any later failure);
  * 10. the local sponsor digest equals the paymaster's own sponsorDigest(op) (eth_call);
  * 11. sign (ML-DSA-65, ctx citrate-paymaster/v1, verified locally) and return paymasterData.
@@ -24,7 +25,7 @@ import { decodeFunctionData, encodeFunctionData, getAddress, hexToBytes, isAddre
 
 import { checkAccountOrigin, isCloneOf, parseCreationContext } from './account-origin.js';
 import { hasMemberMint, memberMintRecipients, type KycChecker } from './kyc-check.js';
-import { checkCalls, PQ_ACCOUNT_EXEC_ABI } from './calldata-policy.js';
+import { checkCalls, PQ_ACCOUNT_EXEC_ABI, usesMemberRule } from './calldata-policy.js';
 import { type ChainReader, type PaymasterState } from './chain.js';
 import { type SponsorConfig } from './config.js';
 import { hitRate, reserveBudget, type LimitsRedis } from './limits.js';
@@ -201,7 +202,14 @@ export function createSponsor(deps: SponsorDeps) {
       contextCreation,
     );
     if (origin) refuse(origin, op.sender);
-    const calls = await checkCalls(config.allowRules, op.sender, op.callData, op.factory !== null, isPqAccount);
+    // PQ-SEND: a `members` rule asks identity's KYC verdict for the sender (one generic refusal
+    // to the client, the verdict only in the operator log, as for the mint below).
+    const isVerifiedMember = async (sender: Address): Promise<boolean> => {
+      const verdict = deps.kyc ? await deps.kyc.check(sender) : 'kyc_check_unconfigured';
+      if (verdict !== 'verified') log('info', 'sponsor.member_kyc_refused', { sender, verdict });
+      return verdict === 'verified';
+    };
+    const calls = await checkCalls(config.allowRules, op.sender, op.callData, op.factory !== null, isPqAccount, isVerifiedMember);
     if (calls) refuse(calls, op.sender);
 
     // Owner decision 2026-12-09: no sponsored member mint unless identity says the member's KYC
@@ -328,7 +336,11 @@ export function createSponsor(deps: SponsorDeps) {
     const opGas = op.verificationGasLimit + op.callGasLimit + op.preVerificationGas + config.pmVerificationGas + config.pmPostOpGas;
     if (opGas > config.maxOpGas) refuse('op_gas_above_cap', op.sender);
     // STARK-SOAK F4: a mint whose execution phase reverts would still be paid by the paymaster.
-    if (hasMemberMint(op.callData)) await simulateMint(op);
+    // PQ-SEND: the same for a member's WorkMarket join/withdraw (offer full, past deadline,
+    // wrong bond or nothing to withdraw would revert after the paymaster paid).
+    if (hasMemberMint(op.callData) || usesMemberRule(config.allowRules, op.sender, op.callData, op.factory !== null)) {
+      await simulateMint(op);
+    }
     const budget = await reserveBudget(redis, maxCost, config.dailyBudgetWei, now());
     if (!budget.ok) refuse(budget.reason, op.sender);
     try {

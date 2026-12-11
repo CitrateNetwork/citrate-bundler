@@ -183,6 +183,11 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
     if (!cfg.kycStatusUrl) errors.push('SPONSOR_KYC_STATUS_URL is required when a rule allows member mints (0x0c8e0e23)');
     if (!cfg.kycSecretFile) errors.push('SPONSOR_KYC_STATUS_SECRET_FILE is required when a rule allows member mints (0x0c8e0e23)');
   }
+  // PQ-SEND: a `members` rule is decided by the same KYC check (fail closed without it).
+  if (allowRules.some((r) => r.members)) {
+    if (!cfg.kycStatusUrl) errors.push('SPONSOR_KYC_STATUS_URL is required when a rule is for members');
+    if (!cfg.kycSecretFile) errors.push('SPONSOR_KYC_STATUS_SECRET_FILE is required when a rule is for members');
+  }
   if (cfg.kycStatusUrl) {
     let u: URL | null = null;
     try {
