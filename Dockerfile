@@ -75,6 +75,17 @@ RUN git apply --check /tmp/bundler-single-large-op.patch \
  && git apply /tmp/bundler-single-large-op.patch \
  && grep -q "CITRATE_MAX_BUNDLE_DATA" packages/bundler/src/modules/BundleManager.ts \
  && rm /tmp/bundler-single-large-op.patch
+# TOK1B zero-fee EOA (citrate-chain tok1b_eoa E-1/E-4/E-6): upstream deployed the canonical
+# EntryPoint through the Arachnid proxy at every start (a fee-paying transaction from the
+# bundler EOA, which TOK1B refuses), so the bundler connects to the configured EntryPoint
+# instead; and with citrateZeroFeeEoa (BUNDLER_ZERO_FEE_EOA=true) handleOps carries zero fees,
+# a zero signer balance is not fatal and the beneficiary is never the codeless signer.
+COPY patches/bundler-tok1b-zero-fee.patch /tmp/bundler-tok1b-zero-fee.patch
+RUN git apply --check /tmp/bundler-tok1b-zero-fee.patch \
+ && git apply /tmp/bundler-tok1b-zero-fee.patch \
+ && grep -q "IEntryPoint__factory.connect(entryPointAddress, wallet)" packages/bundler/src/runBundler.ts \
+ && grep -q "export function citrateBundleFees" packages/bundler/src/modules/BundleManager.ts \
+ && rm /tmp/bundler-tok1b-zero-fee.patch
 # Upstream uses bash in its prepack/postpack scripts; alpine ships sh-only.
 RUN apk add --no-cache bash
 # Yarn is the upstream's package manager.

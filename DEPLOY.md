@@ -418,3 +418,33 @@ The FL coordinator's chain writes leave as UserOps from two block-0 PQAccounts
 - Funding (aligned with citrate-pqc#31): both FL accounts are **unfunded at genesis**. Any bond the
   coordinator posts during the soak comes from Treasury by a governance vote; until then
   `fl-post-payout` has nothing to move and the sponsored path covers the zero-value calls.
+
+## TOK1B zero-fee EOA mode (soak, 2026-12-11)
+
+On the TOK1B network the consensus rule `tok1b_eoa` (citrate-chain `core/consensus/src/tok1b_eoa.rs`)
+admits an EOA transaction only when it CALLS the block-0 `PQAccountFactory` or the `EntryPoint`, with
+no value, no contract creation and zero fees (E-1, E-3, E-4); and SALT may not land at an address
+without code (E-6). The bundler EOA therefore holds no SALT and pays no fee. `patches/bundler-tok1b-zero-fee.patch`:
+
+- never deploys anything: upstream v0.7 `connectContracts` CREATE2-deployed the canonical EntryPoint
+  through the Arachnid proxy at every start (a ~7.3M-gas, fee-paying transaction from the bundler EOA)
+  and ignored the configured address; the bundler now connects to `BUNDLER_ENTRYPOINT`;
+- with `BUNDLER_ZERO_FEE_EOA=true` (`citrateZeroFeeEoa` in the generated config): `handleOps` is sent
+  with `maxFeePerGas = maxPriorityFeePerGas = 0` (ethers' `getFeeData` would add a 1.5 gwei tip to any
+  block with a base fee), a zero signer balance is not fatal at boot, and the beneficiary is never
+  redirected to the codeless signer;
+- the beneficiary (`BUNDLER_BENEFICIARY`) must be a PQ account (an address with code): the entrypoint
+  refuses to boot without one, and the bundler's preflight refuses one without code.
+
+Validation in `--unsafe` mode needs no deployed helper: `simulateValidation` / `simulateHandleOp` run as
+an `eth_call` with a state override of `EntryPointSimulations` at the EntryPoint address.
+
+```bash
+# .env on the bundler host (TOK1B soak)
+BUNDLER_ENTRYPOINT=<book contracts.EntryPoint>
+BUNDLER_ZERO_FEE_EOA=true
+BUNDLER_BENEFICIARY=<a PQ account address, with code>
+BUNDLER_OPERATOR_ADDRESS=            # empty: a 0-SALT operator is not an alert here
+docker compose build bundler && docker compose up -d bundler
+docker compose logs --tail 50 bundler | grep -v -i mnemonic   # "citrateZeroFeeEoa: zero-fee handleOps, beneficiary 0x..."
+```
