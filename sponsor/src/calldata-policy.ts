@@ -22,6 +22,16 @@
  *   { "name": "fl-coordinator-claims", "target": "0x<WorkMarket>", "selectors": [claimBond, withdraw],
  *     "senders": ["0x<role:FLCoordinator>"] }   // no value (DEPLOY.md, FL coordinator rules)
  *
+ * `members: true` (PQ-SEND, Core 0.6.1) scopes a rule to verified MEMBERS instead of a fixed list:
+ * the sender's own KYC verdict from identity (`GET /membership/kyc-status`, the same check as the
+ * member mint) must be "verified", asked only when a call matches the rule. Members are not a
+ * static set, so this is how a member call may carry value: `maxValueWei` needs `senders` OR
+ * `members`. WorkMarket.join carries the offer's join bond; withdraw carries none:
+ *   { "name": "member-fl-join", "target": "0x<WorkMarket>", "selectors": [join],
+ *     "members": true, "maxValueWei": "<the largest join bond the soak's offers set>" }
+ *   { "name": "member-fl-withdraw", "target": "0x<WorkMarket>", "selectors": [withdraw],
+ *     "members": true }
+ *
  * - A native transfer must move value (> 0), carry no data, and go to a deployed block-0-factory
  *   PQAccount (a clone of the pinned implementation): under the bootstrap-only EOA rule (E-6)
  *   value only lives at code-bearing accounts, and limiting the recipient to our own clones
@@ -69,7 +79,9 @@ export interface AllowRule {
   selectors?: readonly Hex[];
   nativeTransfer?: boolean;
   senders?: readonly Address[];
-  /** Value a matching contract call may carry (requires `senders`). */
+  /** Only for senders whose identity KYC verdict is "verified" (members are not a fixed list). */
+  members?: true;
+  /** Value a matching contract call may carry (requires `senders` or `members`). */
   maxValueWei?: bigint;
 }
 
@@ -79,7 +91,8 @@ export type CallRefusal =
   | 'batch_too_large'
   | 'call_not_allowed'
   | 'value_on_contract_call'
-  | 'transfer_recipient_not_pq_account';
+  | 'transfer_recipient_not_pq_account'
+  | 'kyc_refused';
 
 export interface Call {
   dest: Address;
@@ -100,7 +113,7 @@ export function parseAllowRules(json: string): AllowRule[] {
     if (typeof r !== 'object' || r === null) throw new Error(`rule ${i}: must be an object`);
     const o = r as Record<string, unknown>;
     if (typeof o.name !== 'string' || o.name.length === 0) throw new Error(`rule ${i}: name required`);
-    const keys = Object.keys(o).filter((k) => !['name', 'target', 'selectors', 'nativeTransfer', 'senders', 'maxValueWei'].includes(k));
+    const keys = Object.keys(o).filter((k) => !['name', 'target', 'selectors', 'nativeTransfer', 'senders', 'members', 'maxValueWei'].includes(k));
     let senders: Address[] | undefined;
     if (o.senders !== undefined) {
       if (!Array.isArray(o.senders) || o.senders.length === 0) throw new Error(`rule ${i}: senders must be a non-empty array`);
@@ -111,20 +124,28 @@ export function parseAllowRules(json: string): AllowRule[] {
       if (new Set(senders).size !== senders.length) throw new Error(`rule ${i}: senders repeat`);
     }
     if (keys.length > 0) throw new Error(`rule ${i}: unknown field ${keys[0]}`);
+    let members: true | undefined;
+    if (o.members !== undefined) {
+      if (o.members !== true) throw new Error(`rule ${i}: members must be true or absent`);
+      if (senders) throw new Error(`rule ${i}: a rule takes senders or members, not both`);
+      members = true;
+    }
     let maxValueWei: bigint | undefined;
     if (o.maxValueWei !== undefined) {
       if (typeof o.maxValueWei !== 'string' || !/^[1-9][0-9]{0,38}$/.test(o.maxValueWei)) {
         throw new Error(`rule ${i}: maxValueWei must be a positive decimal amount in wei`);
       }
       if (o.nativeTransfer !== undefined) throw new Error(`rule ${i}: a nativeTransfer rule takes no maxValueWei`);
-      if (!senders) throw new Error(`rule ${i}: maxValueWei requires senders (only named protocol accounts move value)`);
+      if (!senders && !members) {
+        throw new Error(`rule ${i}: maxValueWei requires senders or members (only named accounts or verified members move value)`);
+      }
       maxValueWei = BigInt(o.maxValueWei);
     }
     if (o.nativeTransfer === true) {
       if (o.target !== undefined || o.selectors !== undefined) {
         throw new Error(`rule ${i}: a nativeTransfer rule takes no target or selectors`);
       }
-      return { name: o.name, nativeTransfer: true, ...(senders ? { senders } : {}) };
+      return { name: o.name, nativeTransfer: true, ...(senders ? { senders } : {}), ...(members ? { members } : {}) };
     }
     if (o.nativeTransfer !== undefined) throw new Error(`rule ${i}: nativeTransfer must be true or absent`);
     let target: 'self' | Address;
@@ -136,7 +157,14 @@ export function parseAllowRules(json: string): AllowRule[] {
       if (typeof s !== 'string' || !/^0x[0-9a-fA-F]{8}$/.test(s)) throw new Error(`rule ${i}: selector ${String(s)} is not 4 bytes`);
       return s.toLowerCase() as Hex;
     });
-    return { name: o.name, target, selectors, ...(senders ? { senders } : {}), ...(maxValueWei ? { maxValueWei } : {}) };
+    return {
+      name: o.name,
+      target,
+      selectors,
+      ...(senders ? { senders } : {}),
+      ...(members ? { members } : {}),
+      ...(maxValueWei ? { maxValueWei } : {}),
+    };
   });
 }
 
@@ -174,6 +202,9 @@ function ruleMatches(rule: AllowRule, call: Call, sender: Address): boolean {
 /**
  * Null when every call is allowed; else the refusal. `isPqAccount(addr)` answers whether a
  * deployed block-0-factory clone sits at `addr` (eth_getCode + the clone check).
+ * `isVerifiedMember(sender)` answers a `members` rule (identity's KYC verdict is "verified"); it is
+ * asked at most once per op and only when a call matches such a rule. Absent = no member rule
+ * passes (fail closed).
  */
 export async function checkCalls(
   rules: readonly AllowRule[],
@@ -181,9 +212,11 @@ export async function checkCalls(
   callData: Hex,
   deploying: boolean,
   isPqAccount: (addr: Address) => Promise<boolean>,
+  isVerifiedMember?: (sender: Address) => Promise<boolean>,
 ): Promise<CallRefusal | null> {
   const calls = decodeCalls(callData, deploying);
   if (typeof calls === 'string') return calls;
+  let member: boolean | undefined;
   // A rule's maxValueWei bounds the SUM of value its calls move in this op, so a batch of
   // capped calls can never move more than one cap (review note on #20).
   const spent = new Map<AllowRule, bigint>();
@@ -196,9 +229,24 @@ export async function checkCalls(
       spent.set(rule, total);
     }
     if (!rule) return 'call_not_allowed';
+    if (rule.members) {
+      member ??= isVerifiedMember ? await isVerifiedMember(sender) : false;
+      if (!member) return 'kyc_refused';
+    }
     if (rule.nativeTransfer && (isAddressEqual(call.dest, sender) || !(await isPqAccount(call.dest)))) {
       return 'transfer_recipient_not_pq_account';
     }
   }
   return null;
+}
+
+/**
+ * True when some call of the op matches a `members` rule (the sponsor simulates such an op's
+ * execution before paying: a reverted join would still cost the paymaster). Undecodable = false
+ * (checkCalls refuses it anyway).
+ */
+export function usesMemberRule(rules: readonly AllowRule[], sender: Address, callData: Hex, deploying: boolean): boolean {
+  const calls = decodeCalls(callData, deploying);
+  if (typeof calls === 'string') return false;
+  return calls.some((call) => rules.find((r) => ruleMatches(r, call, sender))?.members === true);
 }
