@@ -22,6 +22,25 @@ set -eu
 : "${AUTO_BUNDLE_INTERVAL:=3}"
 : "${CFG_DIR:=/app/packages/bundler/localconfig}"
 
+# TOK1B zero-fee EOA mode (citrate-chain tok1b_eoa): the bundler EOA holds no SALT and its
+# handleOps must carry zero fees (E-4); the EntryPoint's gas refund goes to BENEFICIARY, which
+# must hold code (E-6: SALT may not land at a codeless address), so it is required here and
+# the bundler's preflight refuses a beneficiary without code. "true" or "false" only.
+: "${BUNDLER_ZERO_FEE_EOA:=false}"
+case "${BUNDLER_ZERO_FEE_EOA}" in
+  true|false) ;;
+  *)
+    echo "FATAL [TOK1B-EOA]: BUNDLER_ZERO_FEE_EOA must be true or false (got '${BUNDLER_ZERO_FEE_EOA}')." >&2
+    exit 1
+    ;;
+esac
+if [ "${BUNDLER_ZERO_FEE_EOA}" = "true" ] && [ -z "${BENEFICIARY}" ]; then
+  echo "FATAL [TOK1B-EOA]: BUNDLER_ZERO_FEE_EOA=true needs BENEFICIARY (BUNDLER_BENEFICIARY in .env):" >&2
+  echo "  a PQ account (an address with code) that receives the EntryPoint's gas refund. Left" >&2
+  echo "  empty, the bundler would pay it to its own codeless EOA and every handleOps would revert." >&2
+  exit 1
+fi
+
 # --unsafe skips the bundler's debug_traceCall full-validation step: NO
 # ERC-7562 opcode/storage-access checking and NO entity stake checking.
 # Default true because chain 40204 RPC does not yet expose debug_traceCall.
@@ -111,7 +130,8 @@ cat > "${CFG_DIR}/bundler.config.json" <<JSON
   "minStake": "1000000000000000000",
   "minUnstakeDelay": 86400,
   "autoBundleInterval": ${AUTO_BUNDLE_INTERVAL},
-  "autoBundleMempoolSize": 10
+  "autoBundleMempoolSize": 10,
+  "citrateZeroFeeEoa": ${BUNDLER_ZERO_FEE_EOA}
 }
 JSON
 
