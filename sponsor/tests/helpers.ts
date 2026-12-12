@@ -91,7 +91,7 @@ export function rpcOp(over: Record<string, unknown> = {}): Record<string, unknow
 export const ALLOW_RULES = JSON.stringify([
   { name: 'account-setup', target: 'self', selectors: [ROTATE_SELECTOR] },
   { name: 'membership-mint', target: MEMBER_SBT, selectors: [MINT_SELECTOR] },
-  { name: 'transfer', nativeTransfer: true },
+  { name: 'transfer', nativeTransfer: true, members: true },
 ]);
 
 export function baseEnv(over: Record<string, string | undefined> = {}): Record<string, string | undefined> {
