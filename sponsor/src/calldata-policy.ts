@@ -5,7 +5,7 @@
  *
  *   { "name": "account-setup",   "target": "self",     "selectors": ["0x..."] }  // rotate, cancelRecovery
  *   { "name": "membership-mint", "target": "0x<addr>", "selectors": ["0x..."] }  // MemberSBTv2 mint
- *   { "name": "transfer",        "nativeTransfer": true }                         // value, empty data
+ *   { "name": "transfer",        "nativeTransfer": true, "members": true }        // value, empty data; members only
  *   { "name": "attestor-mint",   "target": "0x<sbt>",  "selectors": ["0xcf0c16a7"],
  *     "senders": ["0x<attestor>"] }   // MemberSBTv2.mintByAttestor, only from the attestor account
  *

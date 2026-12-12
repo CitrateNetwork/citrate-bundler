@@ -423,10 +423,11 @@ The FL coordinator's chain writes leave as UserOps from two block-0 PQAccounts
 ### Member sends and FL join/withdraw (PQ-SEND, Citrate Core 0.6.1)
 
 Under `tok1b_eoa` a member's wallet key (EOA) moves no value and pays no fee, so Core 0.6.1 sends
-value and FL calls from the member's PQAccount as sponsored UserOps. Add to `SPONSOR_ALLOW_RULES`
-(the `transfer` rule is already in the template):
+value and FL calls from the member's PQAccount as sponsored UserOps. In `SPONSOR_ALLOW_RULES`
+(all three are in the template):
 
 ```json
+{ "name": "transfer", "nativeTransfer": true, "members": true },
 { "name": "member-fl-join", "target": "<book WorkMarket>", "selectors": ["0xb46d20fa"],
   "members": true, "maxValueWei": "<the largest join bond the soak's offers set>" },
 { "name": "member-fl-withdraw", "target": "<book WorkMarket>", "selectors": ["0x3ccfd60b"],
@@ -434,8 +435,10 @@ value and FL calls from the member's PQAccount as sponsored UserOps. Add to `SPO
 ```
 
 - `transfer` (`nativeTransfer`): value with empty data, only to another block-0-factory
-  PQAccount (never the sender, never into a contract's receive/fallback). Core refuses the same
-  cases before it asks the sponsor.
+  PQAccount (never the sender, never into a contract's receive/fallback), and only from a
+  KYC-verified member (`members: true`, lead decision 2026-12-12: the sponsor pays the gas).
+  The per-account and per-IP rate limits and the daily budget apply as to every op. Core refuses
+  the recipient cases before it asks the sponsor.
 - `members: true` scopes a rule to verified members instead of a fixed `senders` list: the
   sponsor asks identity's `GET /membership/kyc-status` for the sender (the mint's check and
   secret; one generic `kyc_refused` to the client, the verdict only in the operator log). A
@@ -443,8 +446,9 @@ value and FL calls from the member's PQAccount as sponsored UserOps. Add to `SPO
   start. `members` and `senders` are exclusive.
 - `join(uint256,uint128,bytes32[])` carries exactly the offer's join bond from the member
   account's own balance; `maxValueWei` bounds the total per op. `withdraw()` carries none.
-- An op with a `members` call is simulated before signing, as the mint is: an offer that is full
-  or past its deadline, a wrong bond or an empty pull balance is refused, not paid for.
+- An op with a `members` call (transfers included) is simulated before signing, as the mint is:
+  an offer that is full or past its deadline, a wrong bond, an empty pull balance or a transfer
+  the recipient refuses is refused, not paid for.
 
 ## TOK1B zero-fee EOA mode (soak, 2026-12-11)
 

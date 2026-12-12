@@ -38,7 +38,8 @@ const joinData = (id = 7n): Hex => `${JOIN}${id.toString(16).padStart(64, '0')}$
 const MEMBER_RULES = [
   { name: 'member-fl-join', target: MARKET, selectors: [JOIN], members: true, maxValueWei: BOND.toString() },
   { name: 'member-fl-withdraw', target: MARKET, selectors: [WITHDRAW], members: true },
-  { name: 'transfer', nativeTransfer: true },
+  // Lead decision 2026-12-12: the sponsor pays the gas, so a sponsored transfer is for members too.
+  { name: 'transfer', nativeTransfer: true, members: true },
 ];
 const rules = parseAllowRules(JSON.stringify(MEMBER_RULES));
 
@@ -76,11 +77,19 @@ describe('members rules (calldata policy)', () => {
 
   it('asks identity at most once per op, and never for calls outside a members rule', async () => {
     const yes = asked(true);
-    expect(await checkCalls(rules, member, batch([[MARKET, 0n, WITHDRAW], [MARKET, BOND, joinData()]]), false, isPq, yes.fn)).toBeNull();
+    expect(await checkCalls(rules, member, batch([[MARKET, 0n, WITHDRAW], [MARKET, BOND, joinData()], [accountOf(creation(32)), 5n, '0x']]), false, isPq, yes.fn)).toBeNull();
     expect(yes.seen).toHaveLength(1);
+    const setupOnly = parseAllowRules(JSON.stringify([{ name: 'account-setup', target: 'self', selectors: ['0x7353a2b1'] }]));
     const other = asked(true);
-    expect(await checkCalls(rules, member, exec(accountOf(creation(32)), 5n, '0x'), false, isPq, other.fn)).toBeNull();
+    expect(await checkCalls(setupOnly, member, exec(member, 0n, '0x7353a2b1'), false, isPq, other.fn)).toBeNull();
     expect(other.seen).toHaveLength(0);
+  });
+
+  it('a sponsored native transfer needs a verified member, failing closed (lead 2026-12-12)', async () => {
+    const friend = accountOf(creation(32));
+    expect(await checkCalls(rules, member, exec(friend, 5n, '0x'), false, isPq, asked(true).fn)).toBeNull();
+    expect(await checkCalls(rules, member, exec(friend, 5n, '0x'), false, isPq, asked(false).fn)).toBe('kyc_refused');
+    expect(await checkCalls(rules, member, exec(friend, 5n, '0x'), false, isPq)).toBe('kyc_refused');
   });
 
   it('other WorkMarket calls stay refused for members', async () => {
@@ -91,7 +100,10 @@ describe('members rules (calldata policy)', () => {
   it('usesMemberRule finds a members-rule call in execute and executeBatch', () => {
     expect(usesMemberRule(rules, member, exec(MARKET, BOND, joinData()), false)).toBe(true);
     expect(usesMemberRule(rules, member, batch([[accountOf(creation(32)), 1n, '0x'], [MARKET, 0n, WITHDRAW]]), false)).toBe(true);
-    expect(usesMemberRule(rules, member, exec(accountOf(creation(32)), 1n, '0x'), false)).toBe(false);
+    // A transfer is under a members rule too now (lead 2026-12-12), so it is simulated.
+    expect(usesMemberRule(rules, member, exec(accountOf(creation(32)), 1n, '0x'), false)).toBe(true);
+    const setupOnly = parseAllowRules(JSON.stringify([{ name: 'account-setup', target: 'self', selectors: ['0x7353a2b1'] }]));
+    expect(usesMemberRule(setupOnly, member, exec(member, 0n, '0x7353a2b1'), false)).toBe(false);
     expect(usesMemberRule(rules, member, '0xdeadbeef', false)).toBe(false);
   });
 
@@ -180,14 +192,36 @@ describe('the sponsor pays for a member join and withdraw', () => {
     expect(s.lines.some((l) => l.includes('sponsor.member_kyc_refused') && l.includes('kyc_expired'))).toBe(true);
   });
 
-  it('a native transfer to another member account needs no KYC answer and is not simulated', async () => {
-    const s = setup('kyc_unavailable');
-    s.chain.deploy(creation());
+  it('a native transfer is refused (stub and sign) unless the sender is a verified member', async () => {
+    for (const verdict of ['kyc_unavailable', 'kyc_expired', 'kyc_not_verified'] as const) {
+      const s = setup(verdict);
+      s.chain.deploy(creation());
+      const friend = s.chain.deploy(creation(33));
+      const { op, ctx } = deployedOp(exec(friend, 5n, '0x'));
+      expect(await refusal(s.sponsor.stub([op, ENTRY_POINT, CID, ctx], '203.0.113.9'))).toBe('kyc_refused');
+      expect(await refusal(s.sponsor.sign([op, ENTRY_POINT, CID, ctx], '203.0.113.9'))).toBe('kyc_refused');
+    }
+  });
+
+  it('a verified member transfer to another member account is sponsored after simulating it', async () => {
+    const s = setup('verified');
+    const a = s.chain.deploy(creation());
     const friend = s.chain.deploy(creation(33));
     const { op, ctx } = deployedOp(exec(friend, 5n, '0x'));
     expect(await refusal(s.sponsor.sign([op, ENTRY_POINT, CID, ctx], '203.0.113.9'))).toBe('sponsored');
-    expect(s.asks).toHaveLength(0);
-    expect(s.chain.simulated).toHaveLength(0);
+    expect(s.asks).toEqual([a]);
+    expect(s.chain.simulated.at(-1)).toMatchObject({ from: ENTRY_POINT, to: a });
+  });
+
+  it('the per-account rate limit still applies to member transfers', async () => {
+    const s = setup('verified');
+    s.chain.deploy(creation());
+    const friend = s.chain.deploy(creation(33));
+    const { op, ctx } = deployedOp(exec(friend, 5n, '0x'));
+    const outcomes: string[] = [];
+    for (let i = 0; i < 12; i++) outcomes.push(await refusal(s.sponsor.sign([op, ENTRY_POINT, CID, ctx], `203.0.113.${20 + i}`)));
+    expect(outcomes.slice(0, 10).every((o) => o === 'sponsored')).toBe(true);
+    expect(outcomes.slice(10).every((o) => o !== 'sponsored')).toBe(true);
   });
 
   it('a transfer to an address that is not a member account is refused', async () => {
