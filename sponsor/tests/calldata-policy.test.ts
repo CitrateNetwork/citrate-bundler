@@ -6,6 +6,8 @@ import { accountOf, ALLOW_RULES, creation, MEMBER_SBT, MINT_SELECTOR, ROTATE_SEL
 
 const rules = parseAllowRules(ALLOW_RULES);
 const sender = accountOf(creation(1));
+/** Identity's KYC verdict "verified" for every sender (the transfer rule is members-only). */
+const member = async () => true;
 const peer = accountOf(creation(2));
 const stranger = getAddress('0x00000000000000000000000000000000000000aa');
 const isPq = async (a: Address) => a.toLowerCase() === peer.toLowerCase() || a.toLowerCase() === sender.toLowerCase();
@@ -30,6 +32,12 @@ describe('allow-list rules', () => {
     expect(() => parseAllowRules('[{"name":"x","target":"self","selectors":["0x12"]}]')).toThrow();
     expect(() => parseAllowRules('[{"name":"x","target":"nobody","selectors":["0x12345678"]}]')).toThrow();
     expect(() => parseAllowRules('[{"name":"x","nativeTransfer":true,"target":"self"}]')).toThrow();
+    // An unscoped transfer rule (neither members nor senders) is refused: a mis-typed env fails closed.
+    expect(() => parseAllowRules('[{"name":"x","nativeTransfer":true}]')).toThrow(/members .* or senders/);
+    expect(() => parseAllowRules('[{"name":"x","nativeTransfer":true,"members":false}]')).toThrow(/members/);
+    expect(() => parseAllowRules('[{"name":"x","nativeTransfer":true,"member":true}]')).toThrow(/unknown field member/);
+    expect(parseAllowRules('[{"name":"x","nativeTransfer":true,"members":true}]')[0]).toMatchObject({ nativeTransfer: true, members: true });
+    expect(parseAllowRules(`[{"name":"x","nativeTransfer":true,"senders":["${sender}"]}]`)[0]!.senders).toEqual([sender]);
     expect(() => parseAllowRules('[{"name":"x","target":"self","selectors":["0x12345678"],"any":true}]')).toThrow();
     expect(() => parseAllowRules('[{"name":"x","target":"self"}]')).toThrow();
   });
@@ -39,7 +47,9 @@ describe('checkCalls', () => {
   it('admits account setup on self, the membership mint and a transfer to a PQAccount', async () => {
     expect(await checkCalls(rules, sender, exec(sender, 0n, `${ROTATE_SELECTOR}00`), false, isPq)).toBeNull();
     expect(await checkCalls(rules, sender, exec(MEMBER_SBT, 0n, MINT_SELECTOR), false, isPq)).toBeNull();
-    expect(await checkCalls(rules, sender, exec(peer, 5n, '0x'), false, isPq)).toBeNull();
+    // The transfer rule is members-only (lead 2026-12-12): a verified member's transfer passes, no checker refuses.
+    expect(await checkCalls(rules, sender, exec(peer, 5n, '0x'), false, isPq, member)).toBeNull();
+    expect(await checkCalls(rules, sender, exec(peer, 5n, '0x'), false, isPq)).toBe('kyc_refused');
     expect(
       await checkCalls(rules, sender, batch([[sender, 0n, ROTATE_SELECTOR], [MEMBER_SBT, 0n, MINT_SELECTOR]]), false, isPq),
     ).toBeNull();
@@ -62,8 +72,8 @@ describe('checkCalls', () => {
 
   it('refuses value on a contract call and transfers to anything but another PQAccount', async () => {
     expect(await checkCalls(rules, sender, exec(MEMBER_SBT, 1n, MINT_SELECTOR), false, isPq)).toBe('value_on_contract_call');
-    expect(await checkCalls(rules, sender, exec(stranger, 5n, '0x'), false, isPq)).toBe('transfer_recipient_not_pq_account');
-    expect(await checkCalls(rules, sender, exec(sender, 5n, '0x'), false, isPq)).toBe('transfer_recipient_not_pq_account');
+    expect(await checkCalls(rules, sender, exec(stranger, 5n, '0x'), false, isPq, member)).toBe('transfer_recipient_not_pq_account');
+    expect(await checkCalls(rules, sender, exec(sender, 5n, '0x'), false, isPq, member)).toBe('transfer_recipient_not_pq_account');
   });
 
   it('one bad call refuses the whole batch, and batches are bounded', async () => {
