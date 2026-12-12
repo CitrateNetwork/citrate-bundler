@@ -1,0 +1,167 @@
+diff --git a/packages/bundler/src/BundlerConfig.ts b/packages/bundler/src/BundlerConfig.ts
+index 50df591..525a06d 100644
+--- a/packages/bundler/src/BundlerConfig.ts
++++ b/packages/bundler/src/BundlerConfig.ts
+@@ -22,6 +22,8 @@ export interface BundlerConfig {
+   minUnstakeDelay: number
+   autoBundleInterval: number
+   autoBundleMempoolSize: number
++  // Citrate TOK1B (citrate-chain tok1b_eoa E-4/E-6): the bundler EOA pays no fee and holds no SALT.
++  citrateZeroFeeEoa?: boolean
+ }
+ 
+ // TODO: implement merging config (args -> config.js -> default) and runtime shape validation
+@@ -43,7 +45,8 @@ export const BundlerConfigShape = {
+   minStake: ow.string,
+   minUnstakeDelay: ow.number,
+   autoBundleInterval: ow.number,
+-  autoBundleMempoolSize: ow.number
++  autoBundleMempoolSize: ow.number,
++  citrateZeroFeeEoa: ow.optional.boolean
+ }
+ 
+ // TODO: consider if we want any default fields at all
+diff --git a/packages/bundler/src/BundlerServer.ts b/packages/bundler/src/BundlerServer.ts
+index 5262fa7..c1a9eed 100644
+--- a/packages/bundler/src/BundlerServer.ts
++++ b/packages/bundler/src/BundlerServer.ts
+@@ -87,7 +87,18 @@ export class BundlerServer {
+     const signerAddress = await this.wallet.getAddress()
+     const bal = await this.provider.getBalance(signerAddress)
+     this.log('signer', signerAddress, 'balance', utils.formatEther(bal))
+-    if (bal.eq(0)) {
++    if (this.config.citrateZeroFeeEoa === true) {
++      // TOK1B E-6: the EntryPoint pays the bundle's gas refund to the beneficiary, and SALT may
++      // not land at an address without code (the whole handleOps would revert).
++      const beneficiary = this.config.beneficiary
++      if (!utils.isAddress(beneficiary)) {
++        this.fatal(`citrateZeroFeeEoa needs a beneficiary address (got "${beneficiary}")`)
++      }
++      if (await this.provider.getCode(beneficiary) === '0x') {
++        this.fatal(`citrateZeroFeeEoa: beneficiary ${beneficiary} holds no code; it must be a PQ account`)
++      }
++      this.log('citrateZeroFeeEoa: zero-fee handleOps, beneficiary', beneficiary)
++    } else if (bal.eq(0)) {
+       this.fatal('cannot run with zero balance')
+     } else if (bal.lt(parseEther(this.config.minBalance))) {
+       this.log('WARNING: initial balance below --minBalance ', this.config.minBalance)
+diff --git a/packages/bundler/src/UserOpMethodHandler.ts b/packages/bundler/src/UserOpMethodHandler.ts
+index 15381f6..d99af50 100644
+--- a/packages/bundler/src/UserOpMethodHandler.ts
++++ b/packages/bundler/src/UserOpMethodHandler.ts
+@@ -70,7 +70,8 @@ export class UserOpMethodHandler {
+     const currentBalance = await this.provider.getBalance(this.signer.getAddress())
+     let beneficiary = this.config.beneficiary
+     // below min-balance redeem to the signer, to keep it active.
+-    if (currentBalance.lte(this.config.minBalance)) {
++    // Citrate zero-fee mode: the signer is a codeless EOA that pays nothing; never redirect.
++    if (this.config.citrateZeroFeeEoa !== true && currentBalance.lte(this.config.minBalance)) {
+       beneficiary = await this.signer.getAddress()
+       console.log('low balance. using ', beneficiary, 'as beneficiary instead of ', this.config.beneficiary)
+     }
+diff --git a/packages/bundler/src/modules/BundleManager.ts b/packages/bundler/src/modules/BundleManager.ts
+index 0166698..0e90931 100644
+--- a/packages/bundler/src/modules/BundleManager.ts
++++ b/packages/bundler/src/modules/BundleManager.ts
+@@ -20,6 +20,23 @@ const debug = Debug('aa.exec.cron')
+ 
+ const THROTTLED_ENTITY_BUNDLE_COUNT = 4
+ 
++/**
++ * Citrate TOK1B (citrate-chain tok1b_eoa E-4): an EOA transaction must pay no fee, so in
++ * zero-fee mode handleOps carries maxFeePerGas = maxPriorityFeePerGas = 0 whatever the node
++ * quotes (ethers getFeeData adds a 1.5 gwei tip to any block with a base fee). Otherwise the
++ * upstream behaviour: the node's fee data.
++ */
++export function citrateBundleFees (
++  zeroFeeEoa: boolean,
++  feeData?: { maxFeePerGas: BigNumber | null, maxPriorityFeePerGas: BigNumber | null }
++): { maxFeePerGas: BigNumberish, maxPriorityFeePerGas: BigNumberish } {
++  if (zeroFeeEoa) return { maxFeePerGas: 0, maxPriorityFeePerGas: 0 }
++  return {
++    maxPriorityFeePerGas: feeData?.maxPriorityFeePerGas ?? 0,
++    maxFeePerGas: feeData?.maxFeePerGas ?? 0
++  }
++}
++
+ export interface SendBundleReturn {
+   transactionHash: string
+   userOpHashes: string[]
+@@ -42,7 +59,9 @@ export class BundleManager {
+     // use eth_sendRawTransactionConditional with storage map
+     readonly conditionalRpc: boolean,
+     // in conditionalRpc: always put root hash (not specific storage slots) for "sender" entries
+-    readonly mergeToAccountRootHash: boolean = false
++    readonly mergeToAccountRootHash: boolean = false,
++    // Citrate TOK1B: handleOps carries zero fees and the beneficiary is never the signer
++    readonly citrateZeroFeeEoa: boolean = false
+   ) {
+     this.provider = entryPoint.provider as JsonRpcProvider
+     this.signer = entryPoint.signer as JsonRpcSigner
+@@ -83,13 +102,13 @@ export class BundleManager {
+    */
+   async sendBundle (userOps: UserOperation[], beneficiary: string, storageMap: StorageMap): Promise<SendBundleReturn | undefined> {
+     try {
+-      const feeData = await this.provider.getFeeData()
++      const fees = citrateBundleFees(this.citrateZeroFeeEoa,
++        this.citrateZeroFeeEoa ? undefined : await this.provider.getFeeData())
+       // TODO: estimate is not enough. should trace with validation rules, to prevent on-chain revert.
+       const tx = await this.entryPoint.populateTransaction.handleOps(userOps.map(packUserOp), beneficiary, {
+         type: 2,
+         nonce: await this.signer.getTransactionCount(),
+-        maxPriorityFeePerGas: feeData.maxPriorityFeePerGas ?? 0,
+-        maxFeePerGas: feeData.maxFeePerGas ?? 0
++        ...fees
+       })
+       tx.chainId = this.provider._network.chainId
+       let ret: string
+@@ -333,7 +352,9 @@ export class BundleManager {
+     const currentBalance = await this.provider.getBalance(this.signer.getAddress())
+     let beneficiary = this.beneficiary
+     // below min-balance redeem to the signer, to keep it active.
+-    if (currentBalance.lte(this.minSignerBalance)) {
++    // Citrate zero-fee mode: the signer is a codeless EOA that pays nothing; never redirect
++    // (TOK1B E-6 would revert the whole handleOps).
++    if (!this.citrateZeroFeeEoa && currentBalance.lte(this.minSignerBalance)) {
+       beneficiary = await this.signer.getAddress()
+       console.log('low balance. using ', beneficiary, 'as beneficiary instead of ', this.beneficiary)
+     }
+diff --git a/packages/bundler/src/modules/initServer.ts b/packages/bundler/src/modules/initServer.ts
+index c804233..60aba7c 100644
+--- a/packages/bundler/src/modules/initServer.ts
++++ b/packages/bundler/src/modules/initServer.ts
+@@ -25,7 +25,8 @@ export function initServer (config: BundlerConfig, signer: Signer): [ExecutionMa
+   const depositManager = new DepositManager(entryPoint, mempoolManager)
+   const eventsManager = new EventsManager(entryPoint, mempoolManager, reputationManager)
+   const bundleManager = new BundleManager(entryPoint, eventsManager, mempoolManager, validationManager, reputationManager,
+-    config.beneficiary, parseEther(config.minBalance), config.maxBundleGas, config.conditionalRpc)
++    config.beneficiary, parseEther(config.minBalance), config.maxBundleGas, config.conditionalRpc,
++    false, config.citrateZeroFeeEoa === true)
+   const executionManager = new ExecutionManager(reputationManager, mempoolManager, bundleManager, validationManager, depositManager)
+ 
+   reputationManager.addWhitelist(...config.whitelist ?? [])
+diff --git a/packages/bundler/src/runBundler.ts b/packages/bundler/src/runBundler.ts
+index 0200187..a294c6b 100644
+--- a/packages/bundler/src/runBundler.ts
++++ b/packages/bundler/src/runBundler.ts
+@@ -5,6 +5,7 @@ import {
+   deployEntryPoint,
+   erc4337RuntimeVersion,
+   IEntryPoint,
++  IEntryPoint__factory,
+   RpcError,
+   supportsRpcMethod
+ } from '@account-abstraction/utils'
+@@ -34,7 +35,11 @@ export let showStackTraces = false
+ export async function connectContracts (
+   wallet: Signer,
+   entryPointAddress: string): Promise<{ entryPoint: IEntryPoint }> {
+-  const entryPoint = await deployEntryPoint(wallet.provider as any, wallet as any)
++  // Citrate: connect to the CONFIGURED EntryPoint. Upstream CREATE2-deployed the canonical
++  // v0.7 EntryPoint here through the Arachnid proxy (a 7.3M-gas transaction from the bundler EOA
++  // at every start) and ignored entryPointAddress. On TOK1B an EOA may not do that (tok1b_eoa
++  // E-1/E-4), and the book's EntryPoint is not at the canonical address.
++  const entryPoint = IEntryPoint__factory.connect(entryPointAddress, wallet)
+   return {
+     entryPoint
+   }

@@ -44,6 +44,11 @@ services:
       # PBA-L3b-I04: self-serve bk_ minting is refused while --unsafe is on
       # (both here and in the gate). Must match the gate service below.
       GATE_SELF_SERVE_KEYS: ${GATE_SELF_SERVE_KEYS:-false}
+      # TOK1B (citrate-chain tok1b_eoa): the bundler EOA holds no SALT, never deploys and sends
+      # handleOps with zero fees. BUNDLER_BENEFICIARY (a PQ account, an address with code)
+      # receives the EntryPoint's gas refund; required when BUNDLER_ZERO_FEE_EOA=true.
+      BUNDLER_ZERO_FEE_EOA: ${BUNDLER_ZERO_FEE_EOA:-false}
+      BENEFICIARY: ${BUNDLER_BENEFICIARY:-}
     expose:
       - "3000"
     depends_on:
