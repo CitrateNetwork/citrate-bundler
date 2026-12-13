@@ -5,7 +5,7 @@
  *
  *   { "name": "account-setup",   "target": "self",     "selectors": ["0x..."] }  // rotate, cancelRecovery
  *   { "name": "membership-mint", "target": "0x<addr>", "selectors": ["0x..."] }  // MemberSBTv2 mint
- *   { "name": "transfer",        "nativeTransfer": true, "members": true }        // value, empty data; members only
+ *   { "name": "transfer",        "nativeTransfer": true, "members": true }        // value, empty data; members (or senders) required
  *   { "name": "attestor-mint",   "target": "0x<sbt>",  "selectors": ["0xcf0c16a7"],
  *     "senders": ["0x<attestor>"] }   // MemberSBTv2.mintByAttestor, only from the attestor account
  *
@@ -144,6 +144,11 @@ export function parseAllowRules(json: string): AllowRule[] {
     if (o.nativeTransfer === true) {
       if (o.target !== undefined || o.selectors !== undefined) {
         throw new Error(`rule ${i}: a nativeTransfer rule takes no target or selectors`);
+      }
+      // The sponsor pays the gas of every transfer it admits (lead 2026-12-12), so an unscoped
+      // transfer rule (a mis-typed env that dropped "members") fails closed at start-up.
+      if (!senders && !members) {
+        throw new Error(`rule ${i}: a nativeTransfer rule needs members (KYC-verified senders) or senders`);
       }
       return { name: o.name, nativeTransfer: true, ...(senders ? { senders } : {}), ...(members ? { members } : {}) };
     }
