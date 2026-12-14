@@ -16,12 +16,15 @@ import { describe, expect, it } from 'vitest';
 
 import {
   CITRATE_LOG_DEFAULTS,
+  CITRATE_MAX_LOOKBACK_PAGES,
   CITRATE_OP_REFUSED_CODE,
   CITRATE_RESCAN_BLOCKS,
   CitrateOpTracker,
   citrateFindOpEvent,
   citrateLogSettings,
   citrateLogWindows,
+  citrateNextScanStart,
+  citrateNoReceiptAnswer,
   citratePastEvents,
   citrateReasonText,
   citrateRefusalError,
@@ -110,6 +113,53 @@ describe('settings', () => {
     expect(() => citrateLogSettings({ citrateLogPageBlocks: 0 })).toThrow(/citrateLogPageBlocks/);
     expect(() => citrateLogSettings({ citrateReceiptLookbackBlocks: 2.5 })).toThrow(/citrateReceiptLookbackBlocks/);
     expect(() => citrateLogSettings({ citrateLogPageBlocks: 2000, citrateReceiptLookbackBlocks: 1000 })).toThrow(/must not be below/);
+  });
+});
+
+describe('lookback and page size are bounded against each other', () => {
+  it('a lookup is at most 100 node requests', () => {
+    expect(CITRATE_MAX_LOOKBACK_PAGES).toBe(100);
+    expect(citrateLogSettings({ citrateLogPageBlocks: 100, citrateReceiptLookbackBlocks: 10_000 }).citrateReceiptLookbackBlocks).toBe(10_000);
+    expect(() => citrateLogSettings({ citrateLogPageBlocks: 100, citrateReceiptLookbackBlocks: 10_001 })).toThrow(/at most 100 pages/);
+    expect(() => citrateLogSettings({ citrateLogPageBlocks: 1, citrateReceiptLookbackBlocks: 9_999_999 })).toThrow(/at most 100 pages/);
+    // the defaults are 10 pages
+    expect(CITRATE_LOG_DEFAULTS.citrateReceiptLookbackBlocks / CITRATE_LOG_DEFAULTS.citrateLogPageBlocks).toBe(10);
+  });
+
+  it('with the widest settings allowed an unknown hash costs at most 100 requests', async () => {
+    const n = node(5_000_000);
+    const settings = citrateLogSettings({ citrateLogPageBlocks: 10, citrateReceiptLookbackBlocks: 1000 });
+    expect(await citrateFindOpEvent(HASH, n.source(HASH), settings, new CitrateOpTracker())).toBeUndefined();
+    expect(n.asked).toHaveLength(100);
+  });
+});
+
+describe('the live listener and the past-event scan share one start', () => {
+  it('an event never moves the start backward', () => {
+    expect(citrateNextScanStart(undefined, 500)).toBe(501);
+    expect(citrateNextScanStart(400, 500)).toBe(501);
+    // the scan already went past block 900; an event from block 500 arrives late
+    expect(citrateNextScanStart(901, 500)).toBe(901);
+    expect(citrateNextScanStart(501, 500)).toBe(501);
+  });
+
+  it('a late event after a scan: the next scan does not hand the same events over twice', async () => {
+    const n = node(900, [{ blockNumber: 500, hash: HASH }, { blockNumber: 880, hash: OTHER }]);
+    const seen: Ev[] = [];
+    let lastBlock: number | undefined = await citratePastEvents<Ev>(100, n.source(), (e) => seen.push(e));
+    expect(seen).toHaveLength(2);
+    // the live listener now delivers the block-500 event again, as the handler would see it
+    lastBlock = citrateNextScanStart(lastBlock, 500);
+    n.state.tip = 905;
+    lastBlock = await citratePastEvents<Ev>(lastBlock, n.source(), (e) => seen.push(e));
+    expect(seen).toHaveLength(2);
+    expect(lastBlock).toBe(906);
+  });
+
+  it('the patch uses it in the handler every event goes through', () => {
+    const file = 'packages/bundler/src/modules/EventsManager.ts';
+    expect(removedIn(file)).toContain('this.lastBlock = ev.blockNumber + 1');
+    expect(addedIn(file)).toContain('this.lastBlock = citrateNextScanStart(this.lastBlock, ev.blockNumber)');
   });
 });
 
@@ -274,6 +324,25 @@ describe('what the bundler remembers of an operation', () => {
     expect(t.scannedTo('0x4')).toBe(4);
   });
 
+  it('an operation is known from its admission; a drop is kept with its reason', () => {
+    const t = new CitrateOpTracker();
+    expect(t.seen(HASH)).toBe(false);
+    t.noteSeen(HASH);
+    expect(t.seen(HASH.toUpperCase().replace('0X', '0x'))).toBe(true);
+    expect(t.dropNote(HASH)).toBeUndefined();
+    t.noteDropped(HASH, 'no longer valid at bundling:\nAA32 paymaster expired or not due');
+    expect(t.dropNote(HASH)).toBe('no longer valid at bundling: AA32 paymaster expired or not due');
+    // found on chain: nothing more to say about a drop
+    t.noteFound(HASH);
+    expect(t.dropNote(HASH)).toBeUndefined();
+  });
+
+  it('a reason never carries a URL (a node address may hold a credential)', () => {
+    expect(citrateReasonText('missing response (url="https://user:secret@node.example:8545/v1/abc?key=xyz", code=SERVER_ERROR)')).toBe('missing response (url="[url]", code=SERVER_ERROR)');
+    expect(citrateReasonText('could not reach http://10.0.0.5:8545 in time')).toBe('could not reach [url] in time');
+    expect(citrateReasonText('wss://node/ws closed')).toBe('[url] closed');
+  });
+
   it('reasons are one short line', () => {
     expect(citrateReasonText('a\nb\u0000c')).toBe('a b c');
     expect(citrateReasonText('')).toBe('no reason given');
@@ -291,6 +360,99 @@ describe('answers a client can read', () => {
     expect(e.message).toBe('op_dropped: exceeds block gas limit');
     expect(e.data).toEqual({ userOpHash: HASH, reason: 'exceeds block gas limit', dropped: true, failures: 3 });
     expect(citrateRefusalError(HASH, { reason: 'nonce too low', dropped: false, failures: 1 }).message).toBe('bundle_refused: nonce too low');
+  });
+
+  describe('no event on chain: the answer follows the mempool, not only the last record', () => {
+    const APPROVAL = 'no longer valid at bundling: AA32 paymaster expired or not due';
+
+    it('waiting, never refused: null (pending)', () => {
+      const t = new CitrateOpTracker();
+      t.noteSeen(HASH);
+      expect(citrateNoReceiptAnswer(HASH, true, t)).toBeUndefined();
+    });
+
+    it('still in the mempool after a refused send: bundle_refused, with the count', () => {
+      const t = new CitrateOpTracker();
+      t.noteSeen(HASH);
+      t.noteFailed([HASH], 'nonce too low', false);
+      const e = citrateNoReceiptAnswer(HASH, true, t)!;
+      expect(e.code).toBe(-32004);
+      expect(e.message).toBe('bundle_refused: nonce too low');
+      expect(e.data).toEqual({ userOpHash: HASH, reason: 'nonce too low', dropped: false, failures: 1, known: true });
+    });
+
+    it('refused, then left the mempool another way (its sponsor approval ran out): op_dropped, and why', () => {
+      const t = new CitrateOpTracker();
+      t.noteSeen(HASH);
+      t.noteFailed([HASH], 'nonce too low', false);
+      // before the fix this state answered "bundle_refused ... still waiting" for good
+      t.noteDropped(HASH, APPROVAL);
+      const e = citrateNoReceiptAnswer(HASH, false, t)!;
+      expect(e.message).toBe(`op_dropped: ${APPROVAL} (the last send was refused: nonce too low)`);
+      expect(e.data).toEqual({ userOpHash: HASH, reason: `${APPROVAL} (the last send was refused: nonce too low)`, dropped: true, failures: 1, known: true });
+    });
+
+    it('refused, then gone with no note of how: still op_dropped, never "waiting"', () => {
+      const t = new CitrateOpTracker();
+      t.noteSeen(HASH);
+      t.noteFailed([HASH], 'nonce too low', false);
+      const e = citrateNoReceiptAnswer(HASH, false, t)!;
+      expect(e.message).toMatch(/^op_dropped: the operation is no longer in the mempool/);
+      expect(e.message).toContain('(the last send was refused: nonce too low)');
+      expect(e.data.dropped).toBe(true);
+    });
+
+    it('never refused, dropped at bundling (approval ran out before any send): op_dropped, and why', () => {
+      const t = new CitrateOpTracker();
+      t.noteSeen(HASH);
+      t.noteDropped(HASH, APPROVAL);
+      const e = citrateNoReceiptAnswer(HASH, false, t)!;
+      expect(e.message).toBe(`op_dropped: ${APPROVAL}`);
+      expect(e.data).toEqual({ userOpHash: HASH, reason: APPROVAL, dropped: true, failures: 0, known: true });
+    });
+
+    it('dropped by the send itself (the EntryPoint refused it): op_dropped with the EntryPoint reason', () => {
+      const t = new CitrateOpTracker();
+      t.noteSeen(HASH);
+      t.noteFailed([HASH], 'the EntryPoint refused the operation: AA25 invalid account nonce', true);
+      expect(citrateNoReceiptAnswer(HASH, false, t)!.message).toBe('op_dropped: the EntryPoint refused the operation: AA25 invalid account nonce');
+    });
+
+    it('sent and mined by this process, the event not visible yet: null (pending), not an error', () => {
+      const t = new CitrateOpTracker();
+      t.noteSeen(HASH);
+      t.noteSent([HASH], '0x' + '22'.repeat(32), 77);
+      expect(citrateNoReceiptAnswer(HASH, false, t)).toBeUndefined();
+    });
+
+    it('known, gone, nothing recorded: op_dropped (replaced or no longer valid), never null for good', () => {
+      const t = new CitrateOpTracker();
+      t.noteSeen(HASH);
+      const e = citrateNoReceiptAnswer(HASH, false, t)!;
+      expect(e.message).toMatch(/^op_dropped: the operation is no longer in the mempool/);
+      expect(e.data.known).toBe(true);
+    });
+
+    it('no record at all (after a restart, or a hash never sent here): op_unknown, which is not a refusal', () => {
+      const before = new CitrateOpTracker();
+      before.noteSeen(HASH);
+      before.noteFailed([HASH], 'nonce too low', false);
+      // a restart: a new process, an empty mempool, an empty record
+      const after = new CitrateOpTracker();
+      const e = citrateNoReceiptAnswer(HASH, false, after)!;
+      expect(e.code).toBe(-32004);
+      expect(e.message).toMatch(/^op_unknown: this bundler has no record of the operation/);
+      expect(e.message).toMatch(/in memory/);
+      expect(e.message).not.toMatch(/refused|dropped/);
+      expect(e.data).toEqual({ userOpHash: HASH, reason: 'op_unknown', dropped: false, failures: 0, known: false });
+      // and the three words are distinct on the wire
+      const words = [citrateNoReceiptAnswer(HASH, true, before)!, citrateNoReceiptAnswer(HASH, false, before)!, e].map((x) => x.message.split(':')[0]);
+      expect(words).toEqual(['bundle_refused', 'op_dropped', 'op_unknown']);
+    });
+
+    it('in the mempool with no record (the record was evicted): null (pending)', () => {
+      expect(citrateNoReceiptAnswer(HASH, true, new CitrateOpTracker())).toBeUndefined();
+    });
   });
 
   it('an error always carries an integer code', () => {
@@ -314,10 +476,26 @@ describe('the patch wires it into the bundler', () => {
     expect(h).toContain('}, citrateLogSettings(this.config))');
   });
 
-  it('a receipt request for a refused operation throws the coded refusal', () => {
+  it('a receipt request with no event answers from the mempool and the record', () => {
     const h = addedIn('packages/bundler/src/UserOpMethodHandler.ts');
-    expect(h).toContain('const failure = citrateOps.failure(userOpHash)');
+    expect(h).toContain('const refusal = citrateNoReceiptAnswer(userOpHash, this.execManager.citrateInMempool(userOpHash))');
     expect(h).toContain('throw new RpcError(refusal.message, refusal.code, refusal.data)');
+    expect(h).not.toContain('citrateOps.failure(userOpHash)');
+    const x = addedIn('packages/bundler/src/modules/ExecutionManager.ts');
+    expect(x).toContain('citrateInMempool (userOpHash: string): boolean {');
+    // an operation is known from the moment the mempool takes it
+    expect(x).toContain('citrateOps.noteSeen(userOpHash)');
+  });
+
+  it('every way an operation leaves the mempool without a bundle is noted with its reason', () => {
+    const b = addedIn('packages/bundler/src/modules/BundleManager.ts');
+    // second validation (the usual end: the sponsor approval ran out)
+    expect(b).toContain('citrateOps.noteDropped(entry.userOpHash, `no longer valid at bundling: ${citrateErrorText(e)}`)');
+    // a banned paymaster or factory
+    expect(b).toContain("citrateOps.noteDropped(entry.userOpHash, 'its paymaster or factory is banned by this bundler')");
+    // replaced by a newer operation for the same sender and nonce
+    const m = addedIn('packages/bundler/src/modules/MempoolManager.ts');
+    expect(m).toContain("citrateOps.noteDropped(oldEntry.userOpHash, 'replaced by a newer operation for the same sender and nonce')");
   });
 
   it('past events are paged and the start moves past the tip', () => {
@@ -394,7 +572,15 @@ describe('the bundler config carries the log settings (entrypoint, compose)', ()
   it('each is a setting; a bad value or a lookback below one page refuses the start', () => {
     const r = runEntrypoint({ BUNDLER_LOG_PAGE_BLOCKS: '500', BUNDLER_RECEIPT_LOOKBACK_BLOCKS: '20000' });
     expect(r.cfg).toMatchObject({ citrateLogPageBlocks: 500, citrateReceiptLookbackBlocks: 20_000 });
-    const refused: Record<string, string>[] = [{ BUNDLER_LOG_PAGE_BLOCKS: '0' }, { BUNDLER_LOG_PAGE_BLOCKS: 'all' }, { BUNDLER_RECEIPT_LOOKBACK_BLOCKS: '99999999' }, { BUNDLER_RECEIPT_LOOKBACK_BLOCKS: '500' }];
+    const refused: Record<string, string>[] = [
+      { BUNDLER_LOG_PAGE_BLOCKS: '0' },
+      { BUNDLER_LOG_PAGE_BLOCKS: 'all' },
+      { BUNDLER_RECEIPT_LOOKBACK_BLOCKS: '99999999' },
+      { BUNDLER_RECEIPT_LOOKBACK_BLOCKS: '500' },
+      // more than 100 pages of lookback: one lookup would be more than 100 node requests
+      { BUNDLER_RECEIPT_LOOKBACK_BLOCKS: '100001' },
+      { BUNDLER_LOG_PAGE_BLOCKS: '10', BUNDLER_RECEIPT_LOOKBACK_BLOCKS: '1001' },
+    ];
     for (const env of refused) {
       const bad = runEntrypoint(env);
       expect(bad.status, JSON.stringify(env)).toBe(1);
