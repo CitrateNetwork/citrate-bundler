@@ -299,16 +299,18 @@ describe('STARK-SOAK F4/F5: mint simulation before signing, per-op gas cap', () 
     expect(chain.simulated).toHaveLength(0);
   });
 
-  it('caps every sponsored op at SPONSOR_MAX_OP_GAS, default 24M: a real STARK mint as Core declares it fits (lead 2026-12-10)', async () => {
+  it('caps every sponsored op at SPONSOR_MAX_OP_GAS, default 28M: a real STARK mint as Core declares it fits (lead 2026-12-14)', async () => {
     const { sponsor } = setup();
     const fee = { maxFeePerGas: '0x1', maxPriorityFeePerGas: '0x1' };
     // ~19.97M actual (rehearsal), ~22M declared: verification 1M + call 9.5M + preVerification 11M
     // + paymaster 150k = 21.65M -> signed.
     const mint = { verificationGasLimit: toHex(1_000_000), callGasLimit: toHex(9_500_000), preVerificationGas: toHex(11_000_000), ...fee };
     expect((await sponsor.sign([rpcOp(mint), ENTRY_POINT, CID, {}], '203.0.113.7')).paymasterData).toMatch(/^0x/);
-    // 1M + 11.9M + 11M + 150k = 24.05M -> refused (fee 1 wei/gas, so the wei cost cap is not what refuses it)
-    expect(await refusal(sponsor.sign([rpcOp({ ...mint, callGasLimit: toHex(11_900_000) }), ENTRY_POINT, CID, {}], '203.0.113.8'))).toBe('op_gas_above_cap');
-    expect(testConfig().maxOpGas).toBe(24_000_000n);
+    // 1M + 11.9M + 11M + 150k = 24.05M: over the old 24M cap, under the 28M one -> signed
+    expect((await sponsor.sign([rpcOp({ ...mint, callGasLimit: toHex(11_900_000) }), ENTRY_POINT, CID, {}], '203.0.113.8')).paymasterData).toMatch(/^0x/);
+    // 1M + 15.9M + 11M + 150k = 28.05M -> refused (fee 1 wei/gas, so the wei cost cap is not what refuses it)
+    expect(await refusal(sponsor.sign([rpcOp({ ...mint, callGasLimit: toHex(15_900_000) }), ENTRY_POINT, CID, {}], '203.0.113.9'))).toBe('op_gas_above_cap');
+    expect(testConfig().maxOpGas).toBe(28_000_000n);
     expect(() => testConfig({ SPONSOR_MAX_OP_GAS: '30000000' })).toThrow(/SPONSOR_MAX_OP_GAS/);
     expect(testConfig({ SPONSOR_MAX_OP_GAS: '29999999' }).maxOpGas).toBe(29_999_999n);
   });
