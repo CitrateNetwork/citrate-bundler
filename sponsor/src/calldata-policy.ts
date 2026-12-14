@@ -32,6 +32,17 @@
  *   { "name": "member-fl-withdraw", "target": "0x<WorkMarket>", "selectors": [withdraw],
  *     "members": true }
  *
+ * Which rule decides a call does not depend on the order of the list: a rule whose `senders`
+ * name the sender is used before a `members` or unscoped rule that matches the same call, and
+ * two rules that would decide the same call for the same sender are refused at load.
+ *
+ * A native-transfer rule may carry `maxValueWei` too (the most value its calls move per op) and
+ * MUST carry it when it is scoped to `senders`: a service account that pays out names its amount.
+ * `limitPerHour` (optional, 1..10000, only with `senders`) gives those senders their own hourly
+ * sponsorship limit instead of SPONSOR_ACCOUNT_LIMIT_PER_HOUR:
+ *   { "name": "starter-faucet", "nativeTransfer": true, "senders": ["0x<faucet account>"],
+ *     "maxValueWei": "<the claim amount>", "limitPerHour": 120 }
+ *
  * - A native transfer must move value (> 0), carry no data, and go to a deployed block-0-factory
  *   PQAccount (a clone of the pinned implementation): under the bootstrap-only EOA rule (E-6)
  *   value only lives at code-bearing accounts, and limiting the recipient to our own clones
@@ -81,8 +92,10 @@ export interface AllowRule {
   senders?: readonly Address[];
   /** Only for senders whose identity KYC verdict is "verified" (members are not a fixed list). */
   members?: true;
-  /** Value a matching contract call may carry (requires `senders` or `members`). */
+  /** Most value the rule's calls move per op (requires `senders` or `members`). */
   maxValueWei?: bigint;
+  /** Hourly sponsorship limit of the rule's `senders` (instead of the global per-account one). */
+  limitPerHour?: number;
 }
 
 export type CallRefusal =
@@ -91,6 +104,7 @@ export type CallRefusal =
   | 'batch_too_large'
   | 'call_not_allowed'
   | 'value_on_contract_call'
+  | 'transfer_value_above_cap'
   | 'transfer_recipient_not_pq_account'
   | 'kyc_refused';
 
@@ -109,68 +123,145 @@ export function parseAllowRules(json: string): AllowRule[] {
     throw new Error('SPONSOR_ALLOW_RULES must be JSON');
   }
   if (!Array.isArray(raw) || raw.length === 0) throw new Error('SPONSOR_ALLOW_RULES must be a non-empty array');
-  return raw.map((r, i) => {
-    if (typeof r !== 'object' || r === null) throw new Error(`rule ${i}: must be an object`);
-    const o = r as Record<string, unknown>;
-    if (typeof o.name !== 'string' || o.name.length === 0) throw new Error(`rule ${i}: name required`);
-    const keys = Object.keys(o).filter((k) => !['name', 'target', 'selectors', 'nativeTransfer', 'senders', 'members', 'maxValueWei'].includes(k));
-    let senders: Address[] | undefined;
-    if (o.senders !== undefined) {
-      if (!Array.isArray(o.senders) || o.senders.length === 0) throw new Error(`rule ${i}: senders must be a non-empty array`);
-      senders = o.senders.map((a) => {
-        if (typeof a !== 'string' || !isAddress(a, { strict: false })) throw new Error(`rule ${i}: sender ${String(a)} is not an address`);
-        return getAddress(a);
-      });
-      if (new Set(senders).size !== senders.length) throw new Error(`rule ${i}: senders repeat`);
-    }
-    if (keys.length > 0) throw new Error(`rule ${i}: unknown field ${keys[0]}`);
-    let members: true | undefined;
-    if (o.members !== undefined) {
-      if (o.members !== true) throw new Error(`rule ${i}: members must be true or absent`);
-      if (senders) throw new Error(`rule ${i}: a rule takes senders or members, not both`);
-      members = true;
-    }
-    let maxValueWei: bigint | undefined;
-    if (o.maxValueWei !== undefined) {
-      if (typeof o.maxValueWei !== 'string' || !/^[1-9][0-9]{0,38}$/.test(o.maxValueWei)) {
-        throw new Error(`rule ${i}: maxValueWei must be a positive decimal amount in wei`);
-      }
-      if (o.nativeTransfer !== undefined) throw new Error(`rule ${i}: a nativeTransfer rule takes no maxValueWei`);
-      if (!senders && !members) {
-        throw new Error(`rule ${i}: maxValueWei requires senders or members (only named accounts or verified members move value)`);
-      }
-      maxValueWei = BigInt(o.maxValueWei);
-    }
-    if (o.nativeTransfer === true) {
-      if (o.target !== undefined || o.selectors !== undefined) {
-        throw new Error(`rule ${i}: a nativeTransfer rule takes no target or selectors`);
-      }
-      // The sponsor pays the gas of every transfer it admits (lead 2026-12-12), so an unscoped
-      // transfer rule (a mis-typed env that dropped "members") fails closed at start-up.
-      if (!senders && !members) {
-        throw new Error(`rule ${i}: a nativeTransfer rule needs members (KYC-verified senders) or senders`);
-      }
-      return { name: o.name, nativeTransfer: true, ...(senders ? { senders } : {}), ...(members ? { members } : {}) };
-    }
-    if (o.nativeTransfer !== undefined) throw new Error(`rule ${i}: nativeTransfer must be true or absent`);
-    let target: 'self' | Address;
-    if (o.target === 'self') target = 'self';
-    else if (typeof o.target === 'string' && isAddress(o.target, { strict: false })) target = getAddress(o.target);
-    else throw new Error(`rule ${i}: target must be "self" or an address`);
-    if (!Array.isArray(o.selectors) || o.selectors.length === 0) throw new Error(`rule ${i}: selectors required`);
-    const selectors = o.selectors.map((s) => {
-      if (typeof s !== 'string' || !/^0x[0-9a-fA-F]{8}$/.test(s)) throw new Error(`rule ${i}: selector ${String(s)} is not 4 bytes`);
-      return s.toLowerCase() as Hex;
+  const rules = raw.map((r, i) => parseRule(r, i));
+  assertRulesDisjoint(rules);
+  return rules;
+}
+
+function parseRule(r: unknown, i: number): AllowRule {
+  if (typeof r !== 'object' || r === null) throw new Error(`rule ${i}: must be an object`);
+  const o = r as Record<string, unknown>;
+  if (typeof o.name !== 'string' || o.name.length === 0) throw new Error(`rule ${i}: name required`);
+  const keys = Object.keys(o).filter((k) => !['name', 'target', 'selectors', 'nativeTransfer', 'senders', 'members', 'maxValueWei', 'limitPerHour'].includes(k));
+  let senders: Address[] | undefined;
+  if (o.senders !== undefined) {
+    if (!Array.isArray(o.senders) || o.senders.length === 0) throw new Error(`rule ${i}: senders must be a non-empty array`);
+    senders = o.senders.map((a) => {
+      if (typeof a !== 'string' || !isAddress(a, { strict: false })) throw new Error(`rule ${i}: sender ${String(a)} is not an address`);
+      return getAddress(a);
     });
-    return {
-      name: o.name,
-      target,
-      selectors,
-      ...(senders ? { senders } : {}),
-      ...(members ? { members } : {}),
-      ...(maxValueWei ? { maxValueWei } : {}),
-    };
+    if (new Set(senders).size !== senders.length) throw new Error(`rule ${i}: senders repeat`);
+  }
+  if (keys.length > 0) throw new Error(`rule ${i}: unknown field ${keys[0]}`);
+  let members: true | undefined;
+  if (o.members !== undefined) {
+    if (o.members !== true) throw new Error(`rule ${i}: members must be true or absent`);
+    if (senders) throw new Error(`rule ${i}: a rule takes senders or members, not both`);
+    members = true;
+  }
+  let maxValueWei: bigint | undefined;
+  if (o.maxValueWei !== undefined) {
+    if (typeof o.maxValueWei !== 'string' || !/^[1-9][0-9]{0,38}$/.test(o.maxValueWei)) {
+      throw new Error(`rule ${i}: maxValueWei must be a positive decimal amount in wei`);
+    }
+    if (!senders && !members) {
+      throw new Error(`rule ${i}: maxValueWei requires senders or members (only named accounts or verified members move value)`);
+    }
+    maxValueWei = BigInt(o.maxValueWei);
+  }
+  let limitPerHour: number | undefined;
+  if (o.limitPerHour !== undefined) {
+    if (typeof o.limitPerHour !== 'number' || !Number.isInteger(o.limitPerHour) || o.limitPerHour < 1 || o.limitPerHour > 10_000) {
+      throw new Error(`rule ${i} (${o.name}): limitPerHour must be an integer from 1 to 10000`);
+    }
+    if (!senders) throw new Error(`rule ${i} (${o.name}): limitPerHour requires senders (it is the limit of those accounts)`);
+    limitPerHour = o.limitPerHour;
+  }
+  const extras = { ...(maxValueWei ? { maxValueWei } : {}), ...(limitPerHour ? { limitPerHour } : {}) };
+  if (o.nativeTransfer === true) {
+    if (o.target !== undefined || o.selectors !== undefined) {
+      throw new Error(`rule ${i}: a nativeTransfer rule takes no target or selectors`);
+    }
+    // The sponsor pays the gas of every transfer it admits (lead 2026-12-12), so an unscoped
+    // transfer rule (a mis-typed env that dropped "members") fails closed at start-up.
+    if (!senders && !members) {
+      throw new Error(`rule ${i}: a nativeTransfer rule needs members (KYC-verified senders) or senders`);
+    }
+    // A sender-scoped transfer rule pays out from a service account: it names the most it moves per op.
+    if (senders && maxValueWei === undefined) {
+      throw new Error(`rule ${i} (${o.name}): a nativeTransfer rule with senders needs maxValueWei (the most value one op moves)`);
+    }
+    return { name: o.name, nativeTransfer: true, ...(senders ? { senders } : {}), ...(members ? { members } : {}), ...extras };
+  }
+  if (o.nativeTransfer !== undefined) throw new Error(`rule ${i}: nativeTransfer must be true or absent`);
+  let target: 'self' | Address;
+  if (o.target === 'self') target = 'self';
+  else if (typeof o.target === 'string' && isAddress(o.target, { strict: false })) target = getAddress(o.target);
+  else throw new Error(`rule ${i}: target must be "self" or an address`);
+  if (!Array.isArray(o.selectors) || o.selectors.length === 0) throw new Error(`rule ${i}: selectors required`);
+  const selectors = o.selectors.map((s) => {
+    if (typeof s !== 'string' || !/^0x[0-9a-fA-F]{8}$/.test(s)) throw new Error(`rule ${i}: selector ${String(s)} is not 4 bytes`);
+    return s.toLowerCase() as Hex;
   });
+  return {
+    name: o.name,
+    target,
+    selectors,
+    ...(senders ? { senders } : {}),
+    ...(members ? { members } : {}),
+    ...extras,
+  };
+}
+
+/** What both rules would match, or null when no call matches both shapes. */
+function sharedShape(a: AllowRule, b: AllowRule): string | null {
+  if (a.nativeTransfer || b.nativeTransfer) return a.nativeTransfer && b.nativeTransfer ? 'a native transfer' : null;
+  // "self" is the sender, a fixed target is a contract: the same call only when both say the same.
+  const sameTarget =
+    a.target === 'self' || b.target === 'self' ? a.target === b.target : !!a.target && !!b.target && isAddressEqual(a.target, b.target);
+  if (!sameTarget) return null;
+  const sel = (a.selectors ?? []).find((s) => (b.selectors ?? []).includes(s));
+  return sel ? `${sel} on ${a.target}` : null;
+}
+
+/**
+ * Refuse a list in which two rules would decide the same call for the same sender: which one
+ * applies would then depend on their order. A `senders` rule beside a `members` or unscoped rule
+ * is not such a pair (the `senders` rule is used for its senders, the other for everyone else).
+ */
+export function assertRulesDisjoint(rules: readonly AllowRule[]): void {
+  for (let i = 0; i < rules.length; i++) {
+    for (let j = i + 1; j < rules.length; j++) {
+      const a = rules[i] as AllowRule;
+      const b = rules[j] as AllowRule;
+      const shape = sharedShape(a, b);
+      if (!shape) continue;
+      let who: string | null = null;
+      if (a.senders && b.senders) {
+        const shared = a.senders.find((s) => b.senders?.some((t) => isAddressEqual(s, t)));
+        if (shared) who = `sender ${shared}`;
+      } else if (!a.senders && !b.senders) {
+        who = 'every sender';
+      }
+      if (who) {
+        throw new Error(
+          `rules "${a.name}" and "${b.name}" both match ${shape} for ${who}: one would hide the other. ` +
+            'Give them different selectors, targets or senders, or merge them.',
+        );
+      }
+    }
+  }
+}
+
+/**
+ * The rule that decides a call: the one whose `senders` name the sender, else the `members` or
+ * unscoped one. A loaded list has at most one of each for any call (assertRulesDisjoint), so the
+ * answer does not depend on the order of the list.
+ */
+function pickRule(rules: readonly AllowRule[], call: Call, sender: Address): AllowRule | undefined {
+  const hits = rules.filter((r) => ruleMatches(r, call, sender));
+  return hits.find((r) => r.senders) ?? hits[0];
+}
+
+/**
+ * Whether a rule names `sender` in its `senders`, and the hourly limit those rules give it (the
+ * largest, when several name it and set one).
+ */
+export function senderLimitPerHour(rules: readonly AllowRule[], sender: Address): { named: boolean; limitPerHour?: number } {
+  const naming = rules.filter((r) => r.senders?.some((s) => isAddressEqual(s, sender)));
+  if (naming.length === 0) return { named: false };
+  const limits = naming.flatMap((r) => (r.limitPerHour === undefined ? [] : [r.limitPerHour]));
+  return limits.length === 0 ? { named: true } : { named: true, limitPerHour: Math.max(...limits) };
 }
 
 /** The calls an op makes, or the refusal. `deploying` = the op carries factory/factoryData. */
@@ -226,7 +317,7 @@ export async function checkCalls(
   // capped calls can never move more than one cap (review note on #20).
   const spent = new Map<AllowRule, bigint>();
   for (const call of calls) {
-    const rule = rules.find((r) => ruleMatches(r, call, sender));
+    const rule = pickRule(rules, call, sender);
     if (call.data !== '0x' && call.value !== 0n) {
       if (rule?.maxValueWei === undefined) return 'value_on_contract_call';
       const total = (spent.get(rule) ?? 0n) + call.value;
@@ -234,6 +325,11 @@ export async function checkCalls(
       spent.set(rule, total);
     }
     if (!rule) return 'call_not_allowed';
+    if (rule.nativeTransfer && rule.maxValueWei !== undefined) {
+      const total = (spent.get(rule) ?? 0n) + call.value;
+      if (total > rule.maxValueWei) return 'transfer_value_above_cap';
+      spent.set(rule, total);
+    }
     if (rule.members) {
       member ??= isVerifiedMember ? await isVerifiedMember(sender) : false;
       if (!member) return 'kyc_refused';
@@ -253,5 +349,5 @@ export async function checkCalls(
 export function usesMemberRule(rules: readonly AllowRule[], sender: Address, callData: Hex, deploying: boolean): boolean {
   const calls = decodeCalls(callData, deploying);
   if (typeof calls === 'string') return false;
-  return calls.some((call) => rules.find((r) => ruleMatches(r, call, sender))?.members === true);
+  return calls.some((call) => pickRule(rules, call, sender)?.members === true);
 }
