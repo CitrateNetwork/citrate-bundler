@@ -120,6 +120,28 @@ if [ "$((BUNDLER_MAX_BUNDLE_GAS + BUNDLER_BUNDLE_GAS_OVERHEAD))" -gt "${BUNDLER_
   echo "  BUNDLER_BLOCK_GAS_CEILING (${BUNDLER_BLOCK_GAS_CEILING}): the node refuses a transaction above it." >&2
   exit 1
 fi
+# Log paging (LOG-PAGE): the node answers eth_getLogs for a bounded block range only.
+#   BUNDLER_LOG_PAGE_BLOCKS          most blocks one eth_getLogs request spans
+#   BUNDLER_RECEIPT_LOOKBACK_BLOCKS  how far back from the tip a receipt lookup scans
+: "${BUNDLER_LOG_PAGE_BLOCKS:=1000}"
+: "${BUNDLER_RECEIPT_LOOKBACK_BLOCKS:=10000}"
+for citrate_log_name in BUNDLER_LOG_PAGE_BLOCKS BUNDLER_RECEIPT_LOOKBACK_BLOCKS; do
+  eval "citrate_log_value=\${${citrate_log_name}}"
+  case "${citrate_log_value}" in
+    ''|0*|*[!0-9]*)
+      echo "FATAL [LOG-PAGE]: ${citrate_log_name} must be a positive integer (got '${citrate_log_value}')." >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#citrate_log_value}" -gt 7 ]; then
+    echo "FATAL [LOG-PAGE]: ${citrate_log_name} is out of range (got '${citrate_log_value}')." >&2
+    exit 1
+  fi
+done
+if [ "${BUNDLER_RECEIPT_LOOKBACK_BLOCKS}" -lt "${BUNDLER_LOG_PAGE_BLOCKS}" ]; then
+  echo "FATAL [LOG-PAGE]: BUNDLER_RECEIPT_LOOKBACK_BLOCKS must not be below BUNDLER_LOG_PAGE_BLOCKS." >&2
+  exit 1
+fi
 if [ "${BUNDLER_BLOCK_GAS_CEILING}" -gt "${BUNDLER_SIMULATION_GAS_CAP}" ]; then
   echo "FATAL [MINT-GAS]: BUNDLER_SIMULATION_GAS_CAP must be at least BUNDLER_BLOCK_GAS_CEILING" >&2
   echo "  (a bundle that fits a block must also fit a simulation)." >&2
@@ -164,6 +186,8 @@ cat > "${CFG_DIR}/bundler.config.json" <<JSON
   "citrateBlockGasCeiling": ${BUNDLER_BLOCK_GAS_CEILING},
   "citrateBundleGasOverhead": ${BUNDLER_BUNDLE_GAS_OVERHEAD},
   "citrateSimulationGasCap": ${BUNDLER_SIMULATION_GAS_CAP},
+  "citrateLogPageBlocks": ${BUNDLER_LOG_PAGE_BLOCKS},
+  "citrateReceiptLookbackBlocks": ${BUNDLER_RECEIPT_LOOKBACK_BLOCKS},
   "minStake": "1000000000000000000",
   "minUnstakeDelay": 86400,
   "autoBundleInterval": ${AUTO_BUNDLE_INTERVAL},

@@ -286,10 +286,11 @@ describe('answers a client can read', () => {
   it('a refused bundle answers a coded error with the reason, not "pending"', () => {
     const e = citrateRefusalError(HASH, { reason: 'exceeds block gas limit', dropped: true, failures: 3 });
     expect(e.code).toBe(CITRATE_OP_REFUSED_CODE);
-    expect(e.code).toBe(-32610);
-    expect(e.message).toBe('the bundle carrying this operation was refused and the operation was dropped: exceeds block gas limit');
+    expect(e.code).toBe(-32004);
+    // one reason word a client can map, then the node's own words
+    expect(e.message).toBe('op_dropped: exceeds block gas limit');
     expect(e.data).toEqual({ userOpHash: HASH, reason: 'exceeds block gas limit', dropped: true, failures: 3 });
-    expect(citrateRefusalError(HASH, { reason: 'nonce too low', dropped: false, failures: 1 }).message).toMatch(/is still waiting: nonce too low$/);
+    expect(citrateRefusalError(HASH, { reason: 'nonce too low', dropped: false, failures: 1 }).message).toBe('bundle_refused: nonce too low');
   });
 
   it('an error always carries an integer code', () => {

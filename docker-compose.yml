@@ -55,6 +55,10 @@ services:
       BUNDLER_MAX_BUNDLE_GAS: ${BUNDLER_MAX_BUNDLE_GAS:-29000000}
       BUNDLER_BUNDLE_GAS_OVERHEAD: ${BUNDLER_BUNDLE_GAS_OVERHEAD:-100000}
       BUNDLER_SIMULATION_GAS_CAP: ${BUNDLER_SIMULATION_GAS_CAP:-50000000}
+      # The node answers eth_getLogs for a bounded block range: blocks per request, and how far
+      # back from the tip a receipt lookup scans (DEPLOY.md "Receipts and past events").
+      BUNDLER_LOG_PAGE_BLOCKS: ${BUNDLER_LOG_PAGE_BLOCKS:-1000}
+      BUNDLER_RECEIPT_LOOKBACK_BLOCKS: ${BUNDLER_RECEIPT_LOOKBACK_BLOCKS:-10000}
     expose:
       - "3000"
     depends_on:

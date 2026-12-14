@@ -406,6 +406,28 @@ data's intrinsic cost to the callGasLimit when they simulate an inner call.
 `SPONSOR_MAX_COST_PER_OP_WEI` and the on-chain `maxCostPerOp` must cover 28M gas at the soak fee
 (5e16 wei covers it up to about 1.78 gwei).
 
+### Receipts and past events
+
+The node answers `eth_getLogs` only when the range ends at most 1000 blocks past its start. The
+bundler therefore never asks for more than `BUNDLER_LOG_PAGE_BLOCKS` (default 1000) blocks at once:
+
+- **Receipt** (`eth_getUserOperationReceipt`, `eth_getUserOperationByHash`): first the block this
+  bundler mined the bundle in, then pages back from the tip, at most
+  `BUNDLER_RECEIPT_LOOKBACK_BLOCKS` (default 10000). A lookup that found nothing is remembered,
+  so the next one only reads the blocks since. An operation older than the lookback that this
+  process did not send answers `null`.
+- **Past events** (run before every bundle): paged the same way, and the next run starts past the
+  tip it saw even when no event arrived.
+- **A refused bundle is not "pending".** When the chain or the EntryPoint refuses the bundle that
+  carried an operation, `eth_getUserOperationReceipt` answers JSON-RPC error `-32004`. The
+  message starts with one reason word, then the node's or the EntryPoint's own words:
+  `op_dropped: <text>` (the operation left the mempool and must be sent again) or
+  `bundle_refused: <text>` (the last send was refused, the operation is still waiting). `data`
+  is `{ userOpHash, reason, dropped, failures }`. `null` keeps meaning "not known yet". The
+  record is in memory: after a restart the answer is `null` again.
+- Every error answer carries an integer code (a provider error is answered as `-32603` with the
+  node's own words).
+
 Go-day steps (OWNER; with the identity deploy that carries `/membership/kyc-status`):
 
 ```bash
