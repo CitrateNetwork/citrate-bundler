@@ -112,6 +112,8 @@ RUN git apply --check /tmp/citrate-20-receipts.patch \
  && test -f packages/bundler/src/CitrateOps.ts \
  && grep -q "citrateFindOpEvent<UserOperationEventEvent>(userOpHash" packages/bundler/src/UserOpMethodHandler.ts \
  && grep -q "this.lastBlock = await citratePastEvents(" packages/bundler/src/modules/EventsManager.ts \
+ && grep -q "this.lastBlock = citrateNextScanStart(this.lastBlock, ev.blockNumber)" packages/bundler/src/modules/EventsManager.ts \
+ && grep -q "citrateNoReceiptAnswer(userOpHash, this.execManager.citrateInMempool(userOpHash))" packages/bundler/src/UserOpMethodHandler.ts \
  && ! grep -q "queryFilter(this.entryPoint.filters.UserOperationEvent(userOpHash))" packages/bundler/src/UserOpMethodHandler.ts \
  && rm -f /tmp/citrate-20-receipts.patch
 # Upstream uses bash in its prepack/postpack scripts; alpine ships sh-only.

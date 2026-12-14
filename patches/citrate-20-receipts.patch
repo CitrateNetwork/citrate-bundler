@@ -60,14 +60,14 @@ index c1a9eed..0ba298c 100644
        debug('<<', { jsonrpc, id, error })
        return {
 diff --git a/packages/bundler/src/UserOpMethodHandler.ts b/packages/bundler/src/UserOpMethodHandler.ts
-index c3a340d..db53024 100644
+index c3a340d..f6796fe 100644
 --- a/packages/bundler/src/UserOpMethodHandler.ts
 +++ b/packages/bundler/src/UserOpMethodHandler.ts
 @@ -21,6 +21,7 @@ import { ExecutionManager } from './modules/ExecutionManager'
  import { StateOverride, UserOperationByHashResponse, UserOperationReceipt } from './RpcTypes'
  import { calcPreVerificationGas } from '@account-abstraction/sdk'
  import { EventFragment } from '@ethersproject/abi'
-+import { citrateFindOpEvent, citrateLogSettings, citrateOps, citrateRefusalError } from './CitrateOps'
++import { citrateFindOpEvent, citrateLogSettings, citrateNoReceiptAnswer } from './CitrateOps'
  
  const HEX_REGEX = /^0x[a-fA-F\d]*$/i
  
@@ -89,37 +89,39 @@ index c3a340d..db53024 100644
    }
  
    // filter full bundle logs, and leave only logs for the given userOpHash
-@@ -260,6 +266,12 @@ export class UserOpMethodHandler {
+@@ -260,6 +266,13 @@ export class UserOpMethodHandler {
      requireCond(userOpHash?.toString()?.match(HEX_REGEX) != null, 'Missing/invalid userOpHash', -32602)
      const event = await this._getUserOperationEvent(userOpHash)
      if (event == null) {
-+      // Citrate: an operation whose bundle was refused is not "pending": say why.
-+      const failure = citrateOps.failure(userOpHash)
-+      if (failure != null) {
-+        const refusal = citrateRefusalError(userOpHash, failure)
++      // Citrate: no event on chain. Answer from where the operation is now: still in the
++      // mempool (null, or the last refusal), gone from it (dropped, and why), or not known to
++      // this process at all (its record is in memory; a restart clears it).
++      const refusal = citrateNoReceiptAnswer(userOpHash, this.execManager.citrateInMempool(userOpHash))
++      if (refusal != null) {
 +        throw new RpcError(refusal.message, refusal.code, refusal.data)
 +      }
        return null
      }
      const receipt = await event.getTransactionReceipt()
 diff --git a/packages/bundler/src/modules/BundleManager.ts b/packages/bundler/src/modules/BundleManager.ts
-index 6ae2d22..deb1de7 100644
+index fedfb48..9a3477f 100644
 --- a/packages/bundler/src/modules/BundleManager.ts
 +++ b/packages/bundler/src/modules/BundleManager.ts
-@@ -11,10 +11,11 @@ import {
+@@ -11,11 +11,12 @@ import {
    StorageMap,
    mergeStorageMap,
    runContractScript,
 -  packUserOp, IEntryPoint, RpcError, ValidationErrors,
 +  packUserOp, IEntryPoint, RpcError, ValidationErrors, getUserOpHash, citrateErrorText,
-   CITRATE_GAS_DEFAULTS, CitrateGasSettings, citrateBundleGasLimit
+   CITRATE_GAS_DEFAULTS, CitrateGasSettings, citrateBundleGasLimit, citrateBundleGasNeed,
+   citratePreflightParams, citrateRevertData
  } from '@account-abstraction/utils'
  import { EventsManager } from './EventsManager'
 +import { citrateOps } from '../CitrateOps'
  import { ErrorDescription } from '@ethersproject/abi/lib/interface'
  
  const debug = Debug('aa.exec.cron')
-@@ -104,6 +105,9 @@ export class BundleManager {
+@@ -105,6 +106,9 @@ export class BundleManager {
     * @return SendBundleReturn the transaction and UserOp hashes on successful transaction, or null on failed transaction
     */
    async sendBundle (userOps: UserOperation[], beneficiary: string, storageMap: StorageMap): Promise<SendBundleReturn | undefined> {
@@ -129,7 +131,7 @@ index 6ae2d22..deb1de7 100644
      try {
        const fees = citrateBundleFees(this.citrateZeroFeeEoa,
          this.citrateZeroFeeEoa ? undefined : await this.provider.getFeeData())
-@@ -130,6 +134,7 @@ export class BundleManager {
+@@ -136,6 +140,7 @@ export class BundleManager {
          const resp = await this.signer.sendTransaction(tx)
          const rcpt = await resp.wait()
          ret = rcpt.transactionHash
@@ -137,7 +139,7 @@ index 6ae2d22..deb1de7 100644
          // ret = await this.provider.send('eth_sendRawTransaction', [signedTx])
          debug('eth_sendTransaction ret=', ret)
        }
-@@ -137,11 +142,9 @@ export class BundleManager {
+@@ -143,11 +148,9 @@ export class BundleManager {
        debug('ret=', ret)
        debug('sent handleOps with', userOps.length, 'ops. removing from mempool')
        for (const op of userOps) citrateSendFailures.delete(citrateOpKey(op))
@@ -150,7 +152,7 @@ index 6ae2d22..deb1de7 100644
        }
      } catch (e: any) {
        let parsedError: ErrorDescription
-@@ -162,10 +165,12 @@ export class BundleManager {
+@@ -170,10 +173,12 @@ export class BundleManager {
          // every op behind it. Drop it on the chain's size refusal at once, or after
          // CITRATE_MAX_SEND_FAILURES consecutive failures; a transient RPC error or a nonce race
          // only counts (the op stays in the mempool and is retried).
@@ -164,7 +166,7 @@ index 6ae2d22..deb1de7 100644
          return
        }
        const {
-@@ -182,6 +187,9 @@ export class BundleManager {
+@@ -190,6 +195,9 @@ export class BundleManager {
          console.error(`Failed handleOps, but no entity to blame. reason=${reasonStr}`)
        }
        this.mempoolManager.removeUserOp(userOp)
@@ -174,7 +176,24 @@ index 6ae2d22..deb1de7 100644
        console.warn(`Failed handleOps sender=${userOp.sender} reason=${reasonStr}`)
      }
    }
-@@ -369,6 +377,16 @@ export class BundleManager {
+@@ -260,6 +268,7 @@ export class BundleManager {
+       const paymasterStatus = this.reputationManager.getStatus(paymaster)
+       const deployerStatus = this.reputationManager.getStatus(factory)
+       if (paymasterStatus === ReputationStatus.BANNED || deployerStatus === ReputationStatus.BANNED) {
++        citrateOps.noteDropped(entry.userOpHash, 'its paymaster or factory is banned by this bundler')
+         this.mempoolManager.removeUserOp(entry.userOp)
+         continue
+       }
+@@ -353,6 +362,8 @@ export class BundleManager {
+       debug('don\'t blame paymaster', paymaster, ' for account/factory failure', e.message)
+       this.reputationManager.updateSeenStatus(paymaster, -1)
+     }
++    // Citrate: say why the operation left (the usual case: its sponsor approval ran out)
++    citrateOps.noteDropped(entry.userOpHash, `no longer valid at bundling: ${citrateErrorText(e)}`)
+     // failed validation. don't try anymore this userop
+     this.mempoolManager.removeUserOp(entry.userOp)
+   }
+@@ -380,6 +391,16 @@ export class BundleManager {
    }
  
    // helper function to get hashes of all UserOps
@@ -192,14 +211,14 @@ index 6ae2d22..deb1de7 100644
      const { userOpHashes } = await runContractScript(this.entryPoint.provider,
        new GetUserOpHashes__factory(),
 diff --git a/packages/bundler/src/modules/EventsManager.ts b/packages/bundler/src/modules/EventsManager.ts
-index 6eacb91..ea30f9e 100644
+index 6eacb91..c788292 100644
 --- a/packages/bundler/src/modules/EventsManager.ts
 +++ b/packages/bundler/src/modules/EventsManager.ts
 @@ -8,6 +8,8 @@ import {
    UserOperationEventEvent
  } from '@account-abstraction/utils'
  
-+import { CITRATE_LOG_DEFAULTS, CitrateLogSettings, citratePastEvents } from '../CitrateOps'
++import { CITRATE_LOG_DEFAULTS, CitrateLogSettings, citrateNextScanStart, citratePastEvents } from '../CitrateOps'
 +
  const debug = Debug('aa.events')
  
@@ -240,6 +259,72 @@ index 6eacb91..ea30f9e 100644
    }
  
    handleEvent (ev: UserOperationEventEvent | AccountDeployedEvent | SignatureAggregatorChangedEvent): void {
+@@ -57,7 +65,8 @@ export class EventsManager {
+         this.handleAggregatorChangedEvent(ev as any)
+         break
+     }
+-    this.lastBlock = ev.blockNumber + 1
++    // Citrate: the live listener can deliver a block the scan already passed; never go back
++    this.lastBlock = citrateNextScanStart(this.lastBlock, ev.blockNumber)
+   }
+ 
+   handleAggregatorChangedEvent (ev: SignatureAggregatorChangedEvent): void {
+diff --git a/packages/bundler/src/modules/ExecutionManager.ts b/packages/bundler/src/modules/ExecutionManager.ts
+index 421db1d..878ac23 100644
+--- a/packages/bundler/src/modules/ExecutionManager.ts
++++ b/packages/bundler/src/modules/ExecutionManager.ts
+@@ -8,6 +8,7 @@ import { BundleManager, SendBundleReturn } from './BundleManager'
+ import { MempoolManager } from './MempoolManager'
+ import { ReputationManager } from './ReputationManager'
+ import { DepositManager } from './DepositManager'
++import { citrateOps } from '../CitrateOps'
+ 
+ const debug = Debug('aa.exec')
+ 
+@@ -32,6 +33,12 @@ export class ExecutionManager {
+   ) {
+   }
+ 
++  /** Citrate: whether the mempool holds the operation right now. */
++  citrateInMempool (userOpHash: string): boolean {
++    const hash = userOpHash.toLowerCase()
++    return this.mempoolManager.getMempool().some(e => e.userOpHash.toLowerCase() === hash)
++  }
++
+   /**
+    * send a user operation through the bundler.
+    * @param userOp the UserOp to send.
+@@ -52,6 +59,8 @@ export class ExecutionManager {
+         validationResult.paymasterInfo,
+         validationResult.factoryInfo,
+         validationResult.aggregatorInfo)
++      // Citrate: from here on this process knows the hash (eth_getUserOperationReceipt)
++      citrateOps.noteSeen(userOpHash)
+       await this.attemptBundle(false)
+     })
+   }
+diff --git a/packages/bundler/src/modules/MempoolManager.ts b/packages/bundler/src/modules/MempoolManager.ts
+index 1d43dbe..9539f0a 100644
+--- a/packages/bundler/src/modules/MempoolManager.ts
++++ b/packages/bundler/src/modules/MempoolManager.ts
+@@ -9,6 +9,7 @@ import {
+ } from '@account-abstraction/utils'
+ import { ReputationManager } from './ReputationManager'
+ import Debug from 'debug'
++import { citrateOps } from '../CitrateOps'
+ 
+ const debug = Debug('aa.mempool')
+ 
+@@ -89,6 +90,9 @@ export class MempoolManager {
+       const oldEntry = this.mempool[index]
+       this.checkReplaceUserOp(oldEntry, entry)
+       debug('replace userOp', userOp.sender, userOp.nonce)
++      if (oldEntry.userOpHash !== userOpHash) {
++        citrateOps.noteDropped(oldEntry.userOpHash, 'replaced by a newer operation for the same sender and nonce')
++      }
+       this.mempool[index] = entry
+     } else {
+       debug('add userOp', userOp.sender, userOp.nonce)
 diff --git a/packages/bundler/src/modules/initServer.ts b/packages/bundler/src/modules/initServer.ts
 index 50d2765..68c0677 100644
 --- a/packages/bundler/src/modules/initServer.ts

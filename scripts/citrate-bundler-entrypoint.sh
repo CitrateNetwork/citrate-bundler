@@ -142,6 +142,12 @@ if [ "${BUNDLER_RECEIPT_LOOKBACK_BLOCKS}" -lt "${BUNDLER_LOG_PAGE_BLOCKS}" ]; th
   echo "FATAL [LOG-PAGE]: BUNDLER_RECEIPT_LOOKBACK_BLOCKS must not be below BUNDLER_LOG_PAGE_BLOCKS." >&2
   exit 1
 fi
+# One receipt lookup is one node request per page: at most 100 pages of lookback.
+if [ "${BUNDLER_RECEIPT_LOOKBACK_BLOCKS}" -gt "$((BUNDLER_LOG_PAGE_BLOCKS * 100))" ]; then
+  echo "FATAL [LOG-PAGE]: BUNDLER_RECEIPT_LOOKBACK_BLOCKS must be at most 100 x BUNDLER_LOG_PAGE_BLOCKS" >&2
+  echo "  (got ${BUNDLER_RECEIPT_LOOKBACK_BLOCKS} with pages of ${BUNDLER_LOG_PAGE_BLOCKS}): one lookup would be more than 100 node requests." >&2
+  exit 1
+fi
 if [ "${BUNDLER_BLOCK_GAS_CEILING}" -gt "${BUNDLER_SIMULATION_GAS_CAP}" ]; then
   echo "FATAL [MINT-GAS]: BUNDLER_SIMULATION_GAS_CAP must be at least BUNDLER_BLOCK_GAS_CEILING" >&2
   echo "  (a bundle that fits a block must also fit a simulation)." >&2
