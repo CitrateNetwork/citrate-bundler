@@ -1,0 +1,9 @@
+# False positives only. One line per finding fingerprint, each with the reason above it.
+#
+# gate/tests/bundler-process-tls.test.ts at commit 6174236 (the failing-first test commit of the
+# bundler-process TLS change): the generic-api-key rule matched a call that passes a variable
+# holding a throwaway test certificate's private half (generated per run, never committed) next
+# to the name of a TLS group, which is a public constant and not a secret. The line was reworded
+# in the next commit so the current tree does not match; this entry covers the one commit that
+# stays in history (commits are never rewritten here).
+6174236490264c670e6eead16fcf32abd17e0ff8:gate/tests/bundler-process-tls.test.ts:generic-api-key:104

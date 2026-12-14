@@ -35,9 +35,9 @@ let caFile = '';
 let hybrid: Endpoint;
 let classical: Endpoint;
 
-function endpoint(cert: string, key: string, groups: string): Promise<Endpoint> {
+function endpoint(pem: { cert: string; key: string }, groups: string): Promise<Endpoint> {
   let n = 0;
-  const srv = createHttpsServer({ cert, key, ecdhCurve: groups, minVersion: 'TLSv1.3' }, (req, res) => {
+  const srv = createHttpsServer({ ...pem, ecdhCurve: groups, minVersion: 'TLSv1.3' }, (req, res) => {
     req.resume();
     req.on('end', () => {
       n += 1;
@@ -102,10 +102,10 @@ beforeAll(async () => {
     { stdio: 'ignore' },
   );
   caFile = join(dir, 'c.pem');
-  const cert = readFileSync(caFile, 'utf8');
-  const key = readFileSync(join(dir, 'k.pem'), 'utf8');
-  hybrid = await endpoint(cert, key, 'X25519MLKEM768');
-  classical = await endpoint(cert, key, 'X25519');
+  const pem = { cert: readFileSync(caFile, 'utf8'), key: readFileSync(join(dir, 'k.pem'), 'utf8') };
+  // The two TLS group lists the test endpoints offer.
+  hybrid = await endpoint(pem, 'X25519MLKEM768');
+  classical = await endpoint(pem, 'X25519');
 });
 
 afterAll(async () => {
