@@ -81,10 +81,24 @@ export function createRpcPost(opts: RpcTransportOptions): RpcPost {
     new Promise((resolve, reject) => {
       const body = JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params });
       const send = u.protocol === 'https:' ? httpsRequest : httpRequest;
+      // Every path out of this call goes through `done` or `fail`, each of which settles the
+      // promise itself, once, and releases the timer and the socket. Nothing relies on a later
+      // event from a request or response that may already be gone.
+      let settled = false;
       let deadline: NodeJS.Timeout | undefined;
-      const settle = <T>(fn: (v: T) => void, v: T): void => {
+      const finish = (): boolean => {
+        if (settled) return false;
+        settled = true;
         if (deadline) clearTimeout(deadline);
-        fn(v);
+        return true;
+      };
+      const done = (v: RpcReply): void => {
+        if (finish()) resolve(v);
+      };
+      const fail = (e: RpcError): void => {
+        if (!finish()) return;
+        reject(e);
+        req.destroy();
       };
       const req = send(
         u,
@@ -100,37 +114,54 @@ export function createRpcPost(opts: RpcTransportOptions): RpcPost {
           res.on('data', (c: Buffer) => {
             size += c.length;
             if (size > MAX_RESPONSE_BYTES) {
-              req.destroy(new RpcError('RPC response too large'));
+              fail(new RpcError('RPC response too large'));
               return;
             }
             chunks.push(c);
           });
           res.on('end', () => {
+            if (!res.complete) {
+              fail(new RpcError('RPC unreachable: the response ended before it was complete'));
+              return;
+            }
             let j: unknown;
             try {
               j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
             } catch {
-              settle(reject, new RpcError('RPC returned non-JSON'));
+              fail(new RpcError('RPC returned non-JSON'));
               return;
             }
-            if (typeof j !== 'object' || j === null) settle(reject, new RpcError('RPC returned non-JSON'));
-            else settle(resolve, j as RpcReply);
+            if (typeof j !== 'object' || j === null) fail(new RpcError('RPC returned non-JSON'));
+            else done(j as RpcReply);
           });
+          // A response that stops part-way (the connection closes after the headers) emits
+          // `aborted`/`error`/`close` on the response, not on the request.
+          res.on('aborted', () => fail(new RpcError('RPC unreachable: the connection closed mid-response')));
+          res.on('error', (e) => fail(new RpcError(`RPC unreachable: ${e.message}`)));
+          res.on('close', () => fail(new RpcError('RPC unreachable: the connection closed mid-response')));
         },
       );
       // The socket `timeout` above is an idle timer; this bounds the whole call.
-      deadline = setTimeout(() => req.destroy(new RpcError('RPC timed out')), timeoutMs);
-      req.on('timeout', () => req.destroy(new RpcError('RPC timed out')));
-      req.on('error', (e) => settle(reject, e instanceof RpcError ? e : new RpcError(`RPC unreachable: ${e.message}`)));
+      deadline = setTimeout(() => fail(new RpcError('RPC timed out')), timeoutMs);
+      req.on('timeout', () => fail(new RpcError('RPC timed out')));
+      req.on('error', (e) => fail(e instanceof RpcError ? e : new RpcError(`RPC unreachable: ${e.message}`)));
       req.end(body);
     });
 }
+
+/**
+ * The whole-call bound of the client below (the sponsor's). 10 s, not the 5 s default: this
+ * client carries the mint-sized digest read and mint simulation (about 1.3 MB of JSON each),
+ * and the bound covers handshake, upload and node time together. It is the same bound the gate
+ * gives the same simulation. Reasoned, not measured against a live node.
+ */
+export const RPC_CLIENT_TIMEOUT_MS = 10_000;
 
 /** A JSON-RPC client over the PQ TLS policy above: the result, a node-level error throws. */
 export function createRpc(opts: RpcTransportOptions): RpcRequest {
   const post = createRpcPost(opts);
   return async (method, params) => {
-    const j = await post(method, params);
+    const j = await post(method, params, RPC_CLIENT_TIMEOUT_MS);
     if (j.error) throw new RpcError(`RPC error: ${String(j.error.message ?? 'unknown')}`);
     return j.result;
   };
