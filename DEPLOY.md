@@ -406,6 +406,15 @@ data's intrinsic cost to the callGasLimit when they simulate an inner call.
 `SPONSOR_MAX_COST_PER_OP_WEI` and the on-chain `maxCostPerOp` must cover 28M gas at the soak fee
 (5e16 wei covers it up to about 1.78 gwei).
 
+The cost caps apply to the stub request too (`pm_getPaymasterStubData`), on the limits the
+client declares there. The identity service asks its stub with verificationGasLimit 10,000,000
+(a placeholder for the estimate), so `SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI` (the attestor
+account), `SPONSOR_MAX_COST_PER_OP_WEI` (every other service account) and the on-chain
+`maxCostPerOp` must cover 10,000,000 + the op's call, pre-verification and paymaster gas at the
+fee ceiling in force, or the stub is refused with `cost_above_cap`. The start-up floor
+(`ATTESTOR_MIN_OP_GAS`, 2.6M) is lower than that on purpose: it is a minimum, not the figure
+to set.
+
 ### Receipts and past events
 
 The node answers `eth_getLogs` only when the range ends at most 1000 blocks past its start. The
