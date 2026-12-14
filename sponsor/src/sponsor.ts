@@ -25,7 +25,7 @@ import { decodeFunctionData, encodeFunctionData, getAddress, hexToBytes, isAddre
 
 import { checkAccountOrigin, isCloneOf, parseCreationContext } from './account-origin.js';
 import { hasMemberMint, memberMintRecipients, type KycChecker } from './kyc-check.js';
-import { checkCalls, PQ_ACCOUNT_EXEC_ABI, usesMemberRule } from './calldata-policy.js';
+import { checkCalls, PQ_ACCOUNT_EXEC_ABI, senderLimitPerHour, usesMemberRule } from './calldata-policy.js';
 import { type ChainReader, type PaymasterState } from './chain.js';
 import { type SponsorConfig } from './config.js';
 import { hitRate, reserveBudget, type LimitsRedis } from './limits.js';
@@ -48,6 +48,7 @@ import {
   MAX_TX_DATA_BYTES,
   TOK1B_PAYMASTER_AND_DATA_BYTES,
   wholeOpBytes,
+  firstOpInnerGas,
   maxCostWei,
   packUserOp,
   parseRpcUserOp,
@@ -140,7 +141,12 @@ export function createSponsor(deps: SponsorDeps) {
     throw new SponsorError(ERR_REFUSED, reason);
   }
 
-  async function precheck(params: unknown, clientIp: string): Promise<{ op: RpcUserOp; maxCost: bigint }> {
+  /** The paymaster verification gas this op is signed with: the mint setting for a membership mint. */
+  function pmVerificationGasFor(op: RpcUserOp): bigint {
+    return isMintCall(op.callData, config.mintContract) ? config.pmVerificationGasMint : config.pmVerificationGas;
+  }
+
+  async function precheck(params: unknown, clientIp: string): Promise<{ op: RpcUserOp; maxCost: bigint; pmVerificationGas: bigint }> {
     if (!Array.isArray(params) || params.length < 3) throw new SponsorError(ERR_INVALID_PARAMS, 'params: [userOp, entryPoint, chainId, context?]');
     const [rawOp, ep, cid, context] = params as [unknown, unknown, unknown, unknown];
     if (typeof ep !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(ep) || !isAddressEqual(ep as Address, config.entryPoint)) {
@@ -228,7 +234,8 @@ export function createSponsor(deps: SponsorDeps) {
       }
     }
 
-    const maxCost = maxCostWei(op, config.pmVerificationGas, config.pmPostOpGas);
+    const pmVerificationGas = pmVerificationGasFor(op);
+    const maxCost = maxCostWei(op, pmVerificationGas, config.pmPostOpGas);
     // The attestor account has its own service cap (sized for a mint) under a fee ceiling;
     // the on-chain maxCostPerOp still bounds every op.
     const att = config.attestor && isAddressEqual(op.sender, config.attestor.account) ? config.attestor : null;
@@ -241,7 +248,7 @@ export function createSponsor(deps: SponsorDeps) {
       log('error', 'sponsor.deposit_below_floor', { deposit: state.deposit.toString() });
       refuse('deposit_below_floor', op.sender);
     }
-    return { op, maxCost };
+    return { op, maxCost, pmVerificationGas };
   }
 
   /**
@@ -269,11 +276,11 @@ export function createSponsor(deps: SponsorDeps) {
     return validityWindow(t + BigInt(config.validitySec), after);
   }
 
-  function result(data: Hex, isFinal?: boolean): PaymasterResult {
+  function result(data: Hex, pmVerificationGas: bigint, isFinal?: boolean): PaymasterResult {
     return {
       paymaster: getAddress(config.paymaster),
       paymasterData: data,
-      paymasterVerificationGasLimit: `0x${config.pmVerificationGas.toString(16)}`,
+      paymasterVerificationGasLimit: `0x${pmVerificationGas.toString(16)}`,
       paymasterPostOpGasLimit: `0x${config.pmPostOpGas.toString(16)}`,
       ...(isFinal === undefined ? {} : { isFinal }),
     };
@@ -291,9 +298,9 @@ export function createSponsor(deps: SponsorDeps) {
     } else {
       const d = decodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, data: op.callData });
       if (d.functionName === 'execute') {
-        runs.push({ from: op.sender, to: d.args[0], value: d.args[1], data: d.args[2], gas: op.callGasLimit });
+        runs.push({ from: op.sender, to: d.args[0], value: d.args[1], data: d.args[2], gas: firstOpInnerGas(op.callGasLimit) });
       } else {
-        d.args[0].forEach((to, i) => runs.push({ from: op.sender, to, value: d.args[1][i] ?? 0n, data: d.args[2][i] ?? '0x', gas: op.callGasLimit }));
+        d.args[0].forEach((to, i) => runs.push({ from: op.sender, to, value: d.args[1][i] ?? 0n, data: d.args[2][i] ?? '0x', gas: firstOpInnerGas(op.callGasLimit) }));
       }
     }
     for (const r of runs) {
@@ -308,23 +315,32 @@ export function createSponsor(deps: SponsorDeps) {
     }
   }
 
+  /**
+   * The hourly bucket a signed request is counted in. An account named in a rule's `senders` (a
+   * service account) and the attestor account are counted per account AND source address, with
+   * the rule's own limitPerHour when it sets one; every other account is counted per account.
+   */
+  function accountBucket(sender: Address, clientIp: string): [string, string, { limit: number; windowSec: number }] {
+    const attestor = config.attestor && isAddressEqual(sender, config.attestor.account) ? config.attestor : null;
+    const named = senderLimitPerHour(config.allowRules, sender);
+    const limit = attestor ? attestor.limitPerHour : (named.limitPerHour ?? config.accountLimitPerHour);
+    const rule = { limit, windowSec: 3600 };
+    return named.named || attestor
+      ? ['account-src', `${sender.toLowerCase()}|${clientIp}`, rule]
+      : ['account', sender.toLowerCase(), rule];
+  }
+
   /** ERC-7677 stub: the real layout and length with a zero signature, for gas estimation. */
   async function stub(params: unknown, clientIp: string): Promise<PaymasterResult> {
-    await precheck(params, clientIp);
-    return result(paymasterData(await window(), key.publicKey, new Uint8Array(MLDSA65_SIG_BYTES)), false);
+    const { pmVerificationGas } = await precheck(params, clientIp);
+    return result(paymasterData(await window(), key.publicKey, new Uint8Array(MLDSA65_SIG_BYTES)), pmVerificationGas, false);
   }
 
   async function sign(params: unknown, clientIp: string): Promise<PaymasterResult> {
-    const { op, maxCost } = await precheck(params, clientIp);
+    const { op, maxCost, pmVerificationGas } = await precheck(params, clientIp);
     const acct = await hitRate(
       redis,
-      'account',
-      op.sender.toLowerCase(),
-      {
-        limit:
-          config.attestor && isAddressEqual(op.sender, config.attestor.account) ? config.attestor.limitPerHour : config.accountLimitPerHour,
-        windowSec: 3600,
-      },
+      ...accountBucket(op.sender, clientIp),
       { baseSec: config.backoffBaseSec, maxSec: config.backoffMaxSec },
       now(),
     );
@@ -333,7 +349,7 @@ export function createSponsor(deps: SponsorDeps) {
       throw new SponsorError(ERR_RATE_LIMITED, acct.reason, acct.retryAfterSec);
     }
     // STARK-SOAK F5: every sponsored op fits one bundle and one block.
-    const opGas = op.verificationGasLimit + op.callGasLimit + op.preVerificationGas + config.pmVerificationGas + config.pmPostOpGas;
+    const opGas = op.verificationGasLimit + op.callGasLimit + op.preVerificationGas + pmVerificationGas + config.pmPostOpGas;
     if (opGas > config.maxOpGas) refuse('op_gas_above_cap', op.sender);
     // STARK-SOAK F4: a mint whose execution phase reverts would still be paid by the paymaster.
     // PQ-SEND: the same for a member's WorkMarket join/withdraw (offer full, past deadline,
@@ -345,7 +361,7 @@ export function createSponsor(deps: SponsorDeps) {
     if (!budget.ok) refuse(budget.reason, op.sender);
     try {
       const win = await window();
-      const prefix = signedPrefix(paymasterHead(config.paymaster, config.pmVerificationGas, config.pmPostOpGas), win);
+      const prefix = signedPrefix(paymasterHead(config.paymaster, pmVerificationGas, config.pmPostOpGas), win);
       const placeholder = `${prefix}${'00'.repeat(MLDSA65_PK_BYTES + MLDSA65_SIG_BYTES)}` as Hex;
       const packed = packUserOp(op, placeholder);
       const digest = sponsorDigest(packed, config.chainId, config.paymaster);
@@ -366,7 +382,7 @@ export function createSponsor(deps: SponsorDeps) {
         maxCost: maxCost.toString(),
         digest,
       });
-      return result(paymasterData(win, key.publicKey, sig));
+      return result(paymasterData(win, key.publicKey, sig), pmVerificationGas);
     } catch (e) {
       await budget.reservation.release();
       if (e instanceof SponsorError) throw e;

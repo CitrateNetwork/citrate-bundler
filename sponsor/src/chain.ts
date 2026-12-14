@@ -14,7 +14,7 @@ import {
 } from 'viem';
 
 import { RpcError, type RpcRequest } from './pq-rpc.js';
-import { type PackedUserOp } from './userop.js';
+import { intrinsicGas, type PackedUserOp } from './userop.js';
 
 export { createRpc, isPrivateHost, PQ_GROUP, RpcError, type PqTlsMode, type RpcRequest, type RpcTransportOptions } from './pq-rpc.js';
 
@@ -75,17 +75,28 @@ export interface ChainReader {
   /**
    * eth_call of one execution-phase call (STARK-SOAK F4): 'ok', or 'revert' when the node says the
    * call reverts; throws RpcError when the node cannot answer (e.g. EIP-3607 before chain#646).
+   * `gas` is the op's callGasLimit; the reader adds the data's intrinsic cost on the wire.
    */
   simulate(call: { from: Address; to: Address; data: Hex; gas: bigint; value?: bigint }): Promise<'ok' | 'revert'>;
 }
 
+/**
+ * The node's ceiling on the gas one eth_call may name (citrate-chain RPC gas cap). The default of
+ * SPONSOR_READ_CALL_GAS: every read names it, because with no gas named the node simulates with
+ * a small default that the data of a membership mint op alone exceeds.
+ */
+export const DEFAULT_READ_CALL_GAS = 50_000_000n;
+
 export function createChainReader(
   rpc: RpcRequest,
   addrs: { paymaster: Address; entryPoint: Address; factory: Address },
+  opts: { readCallGas?: bigint } = {},
 ): ChainReader {
+  const readCallGas = opts.readCallGas ?? DEFAULT_READ_CALL_GAS;
+  const gasHex = (g: bigint): Hex => `0x${g.toString(16)}`;
   async function call<T>(to: Address, abi: readonly unknown[], functionName: string, args: readonly unknown[] = []): Promise<T> {
     const data = encodeFunctionData({ abi, functionName, args } as never);
-    const out = (await rpc('eth_call', [{ to, data }, 'latest'])) as Hex;
+    const out = (await rpc('eth_call', [{ to, data, gas: gasHex(readCallGas) }, 'latest'])) as Hex;
     if (typeof out !== 'string' || !/^0x([0-9a-fA-F]{2})*$/.test(out) || out === '0x') {
       throw new RpcError(`eth_call ${functionName} returned no data`);
     }
@@ -123,13 +134,18 @@ export function createChainReader(
       return getAddress(await call<Address>(addrs.factory, FACTORY_VIEW_ABI, 'implementation'));
     },
     async simulate(call) {
+      // The op's own limit for the call, plus the intrinsic cost the node charges a top-level
+      // eth_call for the data (the EntryPoint's inner call does not pay it); never above the
+      // node's ceiling.
+      const withIntrinsic = call.gas + intrinsicGas(call.data);
+      const gas = withIntrinsic > readCallGas ? readCallGas : withIntrinsic;
       try {
         await rpc('eth_call', [
           {
             from: call.from,
             to: call.to,
             data: call.data,
-            gas: `0x${call.gas.toString(16)}`,
+            gas: gasHex(gas),
             ...(call.value ? { value: `0x${call.value.toString(16)}` } : {}),
           },
           'latest',

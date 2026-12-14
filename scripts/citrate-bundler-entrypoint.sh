@@ -89,6 +89,82 @@ if [ "${BUNDLER_UNSAFE}" = "true" ] && [ "${GATE_SELF_SERVE_KEYS}" != "false" ];
   exit 1
 fi
 
+# ---- Mint gas settings (MINT-GAS) -------------------------------------------
+# One place for the numbers the bundler must agree on with the node, the gate and the sponsor
+# (DEPLOY.md "Mint gas settings"). A STARK membership mint op is declared at about 25M gas
+# (~10M of calldata for the ~630 KB op, the 0x0131 verify, memory copies):
+#   BUNDLER_BLOCK_GAS_CEILING    the node's per-block gas ceiling (it refuses a transaction above it)
+#   BUNDLER_MAX_BUNDLE_GAS       most gas of the ops in one handleOps (maxBundleGas)
+#   BUNDLER_BUNDLE_GAS_OVERHEAD  fixed gas a handleOps transaction gets over its ops' limits
+#   BUNDLER_SIMULATION_GAS_CAP   most gas the node lets one eth_call / eth_estimateGas name
+# The per-op cap of the gate and the sponsor (28M) must stay below BUNDLER_MAX_BUNDLE_GAS.
+: "${BUNDLER_BLOCK_GAS_CEILING:=30000000}"
+: "${BUNDLER_MAX_BUNDLE_GAS:=29000000}"
+: "${BUNDLER_BUNDLE_GAS_OVERHEAD:=100000}"
+: "${BUNDLER_SIMULATION_GAS_CAP:=50000000}"
+for citrate_gas_name in BUNDLER_BLOCK_GAS_CEILING BUNDLER_MAX_BUNDLE_GAS BUNDLER_BUNDLE_GAS_OVERHEAD BUNDLER_SIMULATION_GAS_CAP; do
+  eval "citrate_gas_value=\${${citrate_gas_name}}"
+  case "${citrate_gas_value}" in
+    ''|0*|*[!0-9]*)
+      echo "FATAL [MINT-GAS]: ${citrate_gas_name} must be a positive integer (got '${citrate_gas_value}')." >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#citrate_gas_value}" -gt 9 ]; then
+    echo "FATAL [MINT-GAS]: ${citrate_gas_name} is out of range (got '${citrate_gas_value}')." >&2
+    exit 1
+  fi
+done
+if [ "$((BUNDLER_MAX_BUNDLE_GAS + BUNDLER_BUNDLE_GAS_OVERHEAD))" -gt "${BUNDLER_BLOCK_GAS_CEILING}" ]; then
+  echo "FATAL [MINT-GAS]: BUNDLER_MAX_BUNDLE_GAS + BUNDLER_BUNDLE_GAS_OVERHEAD must not exceed" >&2
+  echo "  BUNDLER_BLOCK_GAS_CEILING (${BUNDLER_BLOCK_GAS_CEILING}): the node refuses a transaction above it." >&2
+  exit 1
+fi
+# Log paging (LOG-PAGE): the node answers eth_getLogs for a bounded block range only.
+#   BUNDLER_LOG_PAGE_BLOCKS          most blocks one eth_getLogs request spans
+#   BUNDLER_RECEIPT_LOOKBACK_BLOCKS  how far back from the tip a receipt lookup scans
+: "${BUNDLER_LOG_PAGE_BLOCKS:=1000}"
+: "${BUNDLER_RECEIPT_LOOKBACK_BLOCKS:=10000}"
+for citrate_log_name in BUNDLER_LOG_PAGE_BLOCKS BUNDLER_RECEIPT_LOOKBACK_BLOCKS; do
+  eval "citrate_log_value=\${${citrate_log_name}}"
+  case "${citrate_log_value}" in
+    ''|0*|*[!0-9]*)
+      echo "FATAL [LOG-PAGE]: ${citrate_log_name} must be a positive integer (got '${citrate_log_value}')." >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#citrate_log_value}" -gt 7 ]; then
+    echo "FATAL [LOG-PAGE]: ${citrate_log_name} is out of range (got '${citrate_log_value}')." >&2
+    exit 1
+  fi
+done
+if [ "${BUNDLER_RECEIPT_LOOKBACK_BLOCKS}" -lt "${BUNDLER_LOG_PAGE_BLOCKS}" ]; then
+  echo "FATAL [LOG-PAGE]: BUNDLER_RECEIPT_LOOKBACK_BLOCKS must not be below BUNDLER_LOG_PAGE_BLOCKS." >&2
+  exit 1
+fi
+# One receipt lookup is one node request per page: at most 100 pages of lookback.
+if [ "${BUNDLER_RECEIPT_LOOKBACK_BLOCKS}" -gt "$((BUNDLER_LOG_PAGE_BLOCKS * 100))" ]; then
+  echo "FATAL [LOG-PAGE]: BUNDLER_RECEIPT_LOOKBACK_BLOCKS must be at most 100 x BUNDLER_LOG_PAGE_BLOCKS" >&2
+  echo "  (got ${BUNDLER_RECEIPT_LOOKBACK_BLOCKS} with pages of ${BUNDLER_LOG_PAGE_BLOCKS}): one lookup would be more than 100 node requests." >&2
+  exit 1
+fi
+if [ "${BUNDLER_BLOCK_GAS_CEILING}" -gt "${BUNDLER_SIMULATION_GAS_CAP}" ]; then
+  echo "FATAL [MINT-GAS]: BUNDLER_SIMULATION_GAS_CAP must be at least BUNDLER_BLOCK_GAS_CEILING" >&2
+  echo "  (a bundle that fits a block must also fit a simulation)." >&2
+  exit 1
+fi
+# Said at every start (R33-5): the effective numbers, and the largest per-op cap whose own
+# one-op handleOps still fits a block (cap + overhead + 10000 + the two 1/64ths the EntryPoint
+# keeps back around the inner call). The gate and the sponsor refuse to start above it.
+citrate_gas_cap_fit="$(( (BUNDLER_BLOCK_GAS_CEILING - BUNDLER_BUNDLE_GAS_OVERHEAD - 10000) * 3969 / 4096 - 10004 ))"
+if [ "${citrate_gas_cap_fit}" -gt "${BUNDLER_MAX_BUNDLE_GAS}" ]; then
+  citrate_gas_cap_fit="${BUNDLER_MAX_BUNDLE_GAS}"
+fi
+echo "[MINT-GAS] settings: block ceiling ${BUNDLER_BLOCK_GAS_CEILING}, bundle limit ${BUNDLER_MAX_BUNDLE_GAS}, overhead ${BUNDLER_BUNDLE_GAS_OVERHEAD}, simulation cap ${BUNDLER_SIMULATION_GAS_CAP}, largest per-op cap that fits a block ${citrate_gas_cap_fit} (GATE_MAX_SPONSORED_OP_GAS and SPONSOR_MAX_OP_GAS must not exceed it; a membership mint declares 28000000)."
+if [ "${citrate_gas_cap_fit}" -lt 28000000 ]; then
+  echo "WARNING [MINT-GAS]: with these settings no operation of 28000000 gas fits a block: every membership mint will be refused." >&2
+fi
+
 mkdir -p "${CFG_DIR}"
 
 # The runtime user the bundler is exec'd as (see the `exec su` at the bottom).
@@ -114,9 +190,6 @@ chmod 0400 "${CFG_DIR}/mnemonic.txt"
 #   MIN_UNSTAKE_DELAY = 86400 s (1 day)
 # If no beneficiary supplied, the bundler defaults to the operator EOA.
 # Leave the field as an empty string to trigger that.
-# maxBundleGas 25M (owner round 8 item 5): one STARK membership mint op needs ~15-20M gas
-# (~10M of calldata for the ~630 KB op, the 0x0131 verify, memory copies); the chain's
-# producer block gas limit is 30M.
 cat > "${CFG_DIR}/bundler.config.json" <<JSON
 {
   "gasFactor": "1",
@@ -126,7 +199,12 @@ cat > "${CFG_DIR}/bundler.config.json" <<JSON
   "beneficiary": "${BENEFICIARY}",
   "minBalance": "1",
   "mnemonic": "./localconfig/mnemonic.txt",
-  "maxBundleGas": 25000000,
+  "maxBundleGas": ${BUNDLER_MAX_BUNDLE_GAS},
+  "citrateBlockGasCeiling": ${BUNDLER_BLOCK_GAS_CEILING},
+  "citrateBundleGasOverhead": ${BUNDLER_BUNDLE_GAS_OVERHEAD},
+  "citrateSimulationGasCap": ${BUNDLER_SIMULATION_GAS_CAP},
+  "citrateLogPageBlocks": ${BUNDLER_LOG_PAGE_BLOCKS},
+  "citrateReceiptLookbackBlocks": ${BUNDLER_RECEIPT_LOOKBACK_BLOCKS},
   "minStake": "1000000000000000000",
   "minUnstakeDelay": 86400,
   "autoBundleInterval": ${AUTO_BUNDLE_INTERVAL},

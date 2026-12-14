@@ -161,10 +161,13 @@ describe('sponsoring the attestor mint', () => {
 
   it('the attestor gets 600 sponsored ops an hour, everyone else the global limit', async () => {
     const { sponsor, attestor, mintOp, ctx } = setup({ SPONSOR_ATTESTOR_LIMIT_PER_HOUR: '12' });
+    // An account named in a rule's senders is counted per account and source address
+    // (sponsor/tests/rule-order.test.ts): the identity service's own address has the full allowance.
     for (let i = 0; i < 12; i++) {
-      expect(await reason(sponsor.sign([mintOp(attestor), ENTRY_POINT, CID, ctx()], `ip-${i}`))).toBe('ok');
+      expect(await reason(sponsor.sign([mintOp(attestor), ENTRY_POINT, CID, ctx()], 'ip-identity'))).toBe('ok');
     }
-    expect(await reason(sponsor.sign([mintOp(attestor), ENTRY_POINT, CID, ctx()], 'ip-x'))).toBe(`${ERR_RATE_LIMITED}:locked_out`);
+    expect(await reason(sponsor.sign([mintOp(attestor), ENTRY_POINT, CID, ctx()], 'ip-identity'))).toBe(`${ERR_RATE_LIMITED}:locked_out`);
+    expect(await reason(sponsor.sign([mintOp(attestor), ENTRY_POINT, CID, ctx()], 'ip-x'))).toBe('ok');
   });
 });
 

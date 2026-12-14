@@ -1,0 +1,264 @@
+diff --git a/packages/bundler/src/BundlerConfig.ts b/packages/bundler/src/BundlerConfig.ts
+index 525a06d..9a6dc46 100644
+--- a/packages/bundler/src/BundlerConfig.ts
++++ b/packages/bundler/src/BundlerConfig.ts
+@@ -24,6 +24,10 @@ export interface BundlerConfig {
+   autoBundleMempoolSize: number
+   // Citrate TOK1B (citrate-chain tok1b_eoa E-4/E-6): the bundler EOA pays no fee and holds no SALT.
+   citrateZeroFeeEoa?: boolean
++  // Citrate gas settings (packages/utils/src/CitrateGas.ts); absent = that file's defaults.
++  citrateBlockGasCeiling?: number
++  citrateSimulationGasCap?: number
++  citrateBundleGasOverhead?: number
+ }
+ 
+ // TODO: implement merging config (args -> config.js -> default) and runtime shape validation
+@@ -46,7 +50,10 @@ export const BundlerConfigShape = {
+   minUnstakeDelay: ow.number,
+   autoBundleInterval: ow.number,
+   autoBundleMempoolSize: ow.number,
+-  citrateZeroFeeEoa: ow.optional.boolean
++  citrateZeroFeeEoa: ow.optional.boolean,
++  citrateBlockGasCeiling: ow.optional.number,
++  citrateSimulationGasCap: ow.optional.number,
++  citrateBundleGasOverhead: ow.optional.number
+ }
+ 
+ // TODO: consider if we want any default fields at all
+diff --git a/packages/bundler/src/UserOpMethodHandler.ts b/packages/bundler/src/UserOpMethodHandler.ts
+index d99af50..c3a340d 100644
+--- a/packages/bundler/src/UserOpMethodHandler.ts
++++ b/packages/bundler/src/UserOpMethodHandler.ts
+@@ -15,7 +15,7 @@ import {
+   decodeRevertReason,
+   mergeValidationDataValues,
+   UserOperationEventEvent, IEntryPoint, requireCond, deepHexlify, tostr, erc4337RuntimeVersion
+-  , UserOperation
++  , UserOperation, citrateGasSettings, citrateErrorText, citrateRevertData
+ } from '@account-abstraction/utils'
+ import { ExecutionManager } from './modules/ExecutionManager'
+ import { StateOverride, UserOperationByHashResponse, UserOperationReceipt } from './RpcTypes'
+@@ -133,8 +133,21 @@ export class UserOpMethodHandler {
+       // }
+       // }
+     )
++    // Citrate: an estimate has no limits of its own yet, so the simulation names the most gas
++    // the node lets a call name (citrateSimulationGasCap). With none named the node simulates
++    // with a small default that a large operation's data alone exceeds.
++    const citrateGas = citrateGasSettings(this.config)
++    const citrateSimGas = '0x' + citrateGas.citrateSimulationGasCap.toString(16)
++    rpcParams[0].gas = citrateSimGas
+     const ret = await provider.send('eth_call', rpcParams)
+-      .catch((e: any) => { throw new RpcError(decodeRevertReason(e) as string, ValidationErrors.SimulateValidation) })
++      .catch((e: any) => {
++        // Citrate: an error that carries no revert data (the node could not run the call) is
++        // answered with a code and the node's own words, never as an error without a code.
++        const revertData = citrateRevertData(e)
++        const decoded = revertData != null ? decodeRevertReason(revertData) : null
++        if (decoded != null) throw new RpcError(decoded, ValidationErrors.SimulateValidation)
++        throw new RpcError(`the chain node could not simulate the operation: ${citrateErrorText(e)}`, -32603)
++      })
+ 
+     const returnInfo = decodeSimulateHandleOpResult(ret)
+ 
+@@ -147,7 +160,8 @@ export class UserOpMethodHandler {
+     const callGasLimit = await this.provider.estimateGas({
+       from: this.entryPoint.address,
+       to: userOp.sender,
+-      data: userOp.callData
++      data: userOp.callData,
++      gasLimit: citrateSimGas
+     }).then(b => b.toNumber()).catch(err => {
+       const message = err.message.match(/reason="(.*?)"/)?.at(1) ?? 'execution reverted'
+       throw new RpcError(message, ValidationErrors.UserOperationReverted)
+@@ -169,7 +183,7 @@ export class UserOpMethodHandler {
+ 
+     console.log(`UserOperation: Sender=${userOp.sender}  Nonce=${tostr(userOp.nonce)} EntryPoint=${entryPointInput} Paymaster=${userOp.paymaster ?? ''}`)
+     await this.execManager.sendUserOperation(userOp, entryPointInput)
+-    return await this.entryPoint.getUserOpHash(packUserOp(userOp))
++    return await this.entryPoint.getUserOpHash(packUserOp(userOp), { gasLimit: citrateGasSettings(this.config).citrateSimulationGasCap })
+   }
+ 
+   async _getUserOperationEvent (userOpHash: string): Promise<UserOperationEventEvent> {
+diff --git a/packages/bundler/src/modules/BundleManager.ts b/packages/bundler/src/modules/BundleManager.ts
+index 0e90931..fedfb48 100644
+--- a/packages/bundler/src/modules/BundleManager.ts
++++ b/packages/bundler/src/modules/BundleManager.ts
+@@ -11,7 +11,9 @@ import {
+   StorageMap,
+   mergeStorageMap,
+   runContractScript,
+-  packUserOp, IEntryPoint, RpcError, ValidationErrors
++  packUserOp, IEntryPoint, RpcError, ValidationErrors,
++  CITRATE_GAS_DEFAULTS, CitrateGasSettings, citrateBundleGasLimit, citrateBundleGasNeed,
++  citratePreflightParams, citrateRevertData
+ } from '@account-abstraction/utils'
+ import { EventsManager } from './EventsManager'
+ import { ErrorDescription } from '@ethersproject/abi/lib/interface'
+@@ -61,7 +63,9 @@ export class BundleManager {
+     // in conditionalRpc: always put root hash (not specific storage slots) for "sender" entries
+     readonly mergeToAccountRootHash: boolean = false,
+     // Citrate TOK1B: handleOps carries zero fees and the beneficiary is never the signer
+-    readonly citrateZeroFeeEoa: boolean = false
++    readonly citrateZeroFeeEoa: boolean = false,
++    // Citrate: the block gas ceiling and handleOps overhead (packages/utils/src/CitrateGas.ts)
++    readonly citrateGas: CitrateGasSettings = CITRATE_GAS_DEFAULTS
+   ) {
+     this.provider = entryPoint.provider as JsonRpcProvider
+     this.signer = entryPoint.signer as JsonRpcSigner
+@@ -108,9 +112,18 @@ export class BundleManager {
+       const tx = await this.entryPoint.populateTransaction.handleOps(userOps.map(packUserOp), beneficiary, {
+         type: 2,
+         nonce: await this.signer.getTransactionCount(),
++        // Citrate: an explicit limit from the operations' own limits, never above the block
++        // ceiling. Left out, the signer asks the node for an estimate, and the node's answer for
++        // a large bundle is above the ceiling, so the node then refuses the transaction.
++        gasLimit: citrateBundleGasLimit(userOps, this.citrateGas),
+         ...fees
+       })
+       tx.chainId = this.provider._network.chainId
++      // Citrate: pre-flight. With an explicit gas limit the signer asks the node for no estimate,
++      // so nothing else runs the bundle before it is mined. One eth_call of the same handleOps
++      // with the same gas: a bundle the EntryPoint refuses throws here with FailedOp, and the
++      // catch below removes that operation and blames its entity. Nothing is sent.
++      await this.provider.send('eth_call', citratePreflightParams(tx, await this.signer.getAddress()))
+       let ret: string
+       if (this.conditionalRpc) {
+         const signedTx = await this.signer.signTransaction(tx)
+@@ -146,6 +159,8 @@ export class BundleManager {
+           const jsonbody = JSON.parse(body)
+           data = jsonbody.error.data?.data ?? jsonbody.error.data
+         }
++        // Citrate: the pre-flight's error carries its revert data one level up
++        if (typeof data !== 'string') data = citrateRevertData(e)
+ 
+         parsedError = this.entryPoint.interface.parseError(data)
+       } catch (e1) {
+@@ -315,6 +330,9 @@ export class BundleManager {
+       }
+       mergeStorageMap(storageMap, validationResult.storageMap)
+ 
++      // Citrate: a bundle is only as large as one block can run. An operation that would take
++      // the handleOps gas limit past the block ceiling waits for the next bundle.
++      if (bundle.length > 0 && citrateBundleGasNeed([...bundle, entry.userOp], this.citrateGas) > this.citrateGas.citrateBlockGasCeiling) continue
+       const opBytes = citrateOpBytes(entry.userOp)
+       const big = opBytes > CITRATE_MAX_BUNDLE_DATA
+       if (big && bundle.length > 0) continue
+diff --git a/packages/bundler/src/modules/ExecutionManager.ts b/packages/bundler/src/modules/ExecutionManager.ts
+index 6920987..421db1d 100644
+--- a/packages/bundler/src/modules/ExecutionManager.ts
++++ b/packages/bundler/src/modules/ExecutionManager.ts
+@@ -1,7 +1,7 @@
+ import Debug from 'debug'
+ import { Mutex } from 'async-mutex'
+ import { ValidationManager } from '@account-abstraction/validation-manager'
+-import { packUserOp, UserOperation } from '@account-abstraction/utils'
++import { CITRATE_GAS_DEFAULTS, CitrateGasSettings, packUserOp, UserOperation } from '@account-abstraction/utils'
+ import { clearInterval } from 'timers'
+ 
+ import { BundleManager, SendBundleReturn } from './BundleManager'
+@@ -26,7 +26,9 @@ export class ExecutionManager {
+     private readonly mempoolManager: MempoolManager,
+     private readonly bundleManager: BundleManager,
+     private readonly validationManager: ValidationManager,
+-    private readonly depositManager: DepositManager
++    private readonly depositManager: DepositManager,
++    // Citrate: gas named on read calls that carry a whole operation
++    private readonly citrateGas: CitrateGasSettings = CITRATE_GAS_DEFAULTS
+   ) {
+   }
+ 
+@@ -40,7 +42,7 @@ export class ExecutionManager {
+       debug('sendUserOperation')
+       this.validationManager.validateInputParameters(userOp, entryPointInput)
+       const validationResult = await this.validationManager.validateUserOp(userOp, undefined)
+-      const userOpHash = await this.validationManager.entryPoint.getUserOpHash(packUserOp(userOp))
++      const userOpHash = await this.validationManager.entryPoint.getUserOpHash(packUserOp(userOp), { gasLimit: this.citrateGas.citrateSimulationGasCap })
+       await this.depositManager.checkPaymasterDeposit(userOp)
+       this.mempoolManager.addUserOp(userOp,
+         userOpHash,
+diff --git a/packages/bundler/src/modules/initServer.ts b/packages/bundler/src/modules/initServer.ts
+index 60aba7c..50d2765 100644
+--- a/packages/bundler/src/modules/initServer.ts
++++ b/packages/bundler/src/modules/initServer.ts
+@@ -8,7 +8,7 @@ import { Signer } from 'ethers'
+ import { BundlerConfig } from '../BundlerConfig'
+ import { EventsManager } from './EventsManager'
+ import { getNetworkProvider } from '../Config'
+-import { IEntryPoint__factory } from '@account-abstraction/utils'
++import { IEntryPoint__factory, citrateGasSettings } from '@account-abstraction/utils'
+ import { DepositManager } from './DepositManager'
+ 
+ /**
+@@ -21,13 +21,18 @@ export function initServer (config: BundlerConfig, signer: Signer): [ExecutionMa
+   const entryPoint = IEntryPoint__factory.connect(config.entryPoint, signer)
+   const reputationManager = new ReputationManager(getNetworkProvider(config.network), BundlerReputationParams, parseEther(config.minStake), config.minUnstakeDelay)
+   const mempoolManager = new MempoolManager(reputationManager)
+-  const validationManager = new ValidationManager(entryPoint, config.unsafe)
++  // Citrate: one set of gas settings for every simulation and for the handleOps transaction.
++  const citrateGas = citrateGasSettings(config)
++  if (config.maxBundleGas > citrateGas.citrateBlockGasCeiling) {
++    throw new Error(`maxBundleGas ${config.maxBundleGas} is above citrateBlockGasCeiling ${citrateGas.citrateBlockGasCeiling}`)
++  }
++  const validationManager = new ValidationManager(entryPoint, config.unsafe, citrateGas)
+   const depositManager = new DepositManager(entryPoint, mempoolManager)
+   const eventsManager = new EventsManager(entryPoint, mempoolManager, reputationManager)
+   const bundleManager = new BundleManager(entryPoint, eventsManager, mempoolManager, validationManager, reputationManager,
+     config.beneficiary, parseEther(config.minBalance), config.maxBundleGas, config.conditionalRpc,
+-    false, config.citrateZeroFeeEoa === true)
+-  const executionManager = new ExecutionManager(reputationManager, mempoolManager, bundleManager, validationManager, depositManager)
++    false, config.citrateZeroFeeEoa === true, citrateGas)
++  const executionManager = new ExecutionManager(reputationManager, mempoolManager, bundleManager, validationManager, depositManager, citrateGas)
+ 
+   reputationManager.addWhitelist(...config.whitelist ?? [])
+   reputationManager.addBlacklist(...config.blacklist ?? [])
+diff --git a/packages/utils/src/index.ts b/packages/utils/src/index.ts
+index dd631d8..697b1c2 100644
+--- a/packages/utils/src/index.ts
++++ b/packages/utils/src/index.ts
+@@ -8,3 +8,4 @@ export * from './deployEntryPoint'
+ export * from './Utils'
+ export * from './rpcSimulateValidations'
+ export * from './soltypes'
++export * from './CitrateGas'
+diff --git a/packages/validation-manager/src/ValidationManager.ts b/packages/validation-manager/src/ValidationManager.ts
+index c5647a0..aeadecc 100644
+--- a/packages/validation-manager/src/ValidationManager.ts
++++ b/packages/validation-manager/src/ValidationManager.ts
+@@ -23,7 +23,10 @@ import {
+   IEntryPointSimulations__factory,
+   IEntryPoint,
+   ValidationResultStructOutput,
+-  StakeInfoStructOutput
++  StakeInfoStructOutput,
++  CITRATE_GAS_DEFAULTS,
++  CitrateGasSettings,
++  citrateSimulationGas
+ } from '@account-abstraction/utils'
+ import { calcPreVerificationGas } from '@account-abstraction/sdk'
+ 
+@@ -68,7 +71,9 @@ const entryPointSimulations = IEntryPointSimulations__factory.createInterface()
+ export class ValidationManager {
+   constructor (
+     readonly entryPoint: IEntryPoint,
+-    readonly unsafe: boolean
++    readonly unsafe: boolean,
++    // Citrate: the gas named on the simulation call (packages/utils/src/CitrateGas.ts)
++    readonly citrateGas: CitrateGasSettings = CITRATE_GAS_DEFAULTS
+   ) {
+   }
+ 
+@@ -104,9 +109,12 @@ export class ValidationManager {
+   async _callSimulateValidation (userOp: UserOperation): Promise<ValidationResult> {
+     // Promise<IEntryPointSimulations.ValidationResultStructOutput> {
+     const data = entryPointSimulations.encodeFunctionData('simulateValidation', [packUserOp(userOp)])
++    // Citrate: name the gas (the data's intrinsic cost plus the operation's own limits). With
++    // none named the node simulates with a small default that a large operation's data exceeds.
+     const tx = {
+       to: this.entryPoint.address,
+-      data
++      data,
++      gas: '0x' + citrateSimulationGas(data, userOp, this.citrateGas).toString(16)
+     }
+     const stateOverride = {
+       [this.entryPoint.address]: {

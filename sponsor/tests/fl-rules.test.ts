@@ -51,11 +51,11 @@ describe('sender-scoped FL rules', () => {
     expect(await checkCalls(rules, coordinator, exec(LEDGER, BOND, POST_PAYOUT), false, isPq)).toBe('value_on_contract_call');
   });
 
-  it('maxValueWei is refused without senders, on a native-transfer rule, or when malformed', () => {
+  it('maxValueWei is refused without senders or when malformed; a native-transfer rule takes it as its per-op cap', () => {
     expect(() => parseAllowRules(JSON.stringify([{ name: 'x', target: MARKET, selectors: [POST_PAYOUT], maxValueWei: '1' }]))).toThrow(/senders/);
-    expect(() =>
-      parseAllowRules(JSON.stringify([{ name: 'x', nativeTransfer: true, senders: [coordinator], maxValueWei: '1' }])),
-    ).toThrow(/maxValueWei/);
+    expect(
+      parseAllowRules(JSON.stringify([{ name: 'x', nativeTransfer: true, senders: [coordinator], maxValueWei: '1' }]))[0],
+    ).toMatchObject({ nativeTransfer: true, maxValueWei: 1n });
     for (const bad of ['0', '-1', '1e18', 1, '']) {
       expect(() =>
         parseAllowRules(JSON.stringify([{ name: 'x', target: MARKET, selectors: [POST_PAYOUT], senders: [coordinator], maxValueWei: bad }])),
