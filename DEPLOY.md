@@ -439,6 +439,42 @@ fee ceiling in force, or the stub is refused with `cost_above_cap`. The start-up
 (`ATTESTOR_MIN_OP_GAS`, 2.6M) is lower than that on purpose: it is a minimum, not the figure
 to set.
 
+### Receipts and past events
+
+The node answers `eth_getLogs` only when the range ends at most 1000 blocks past its start. The
+bundler therefore never asks for more than `BUNDLER_LOG_PAGE_BLOCKS` (default 1000) blocks at once:
+
+- **Receipt** (`eth_getUserOperationReceipt`, `eth_getUserOperationByHash`): first the block this
+  bundler mined the bundle in, then pages back from the tip, at most
+  `BUNDLER_RECEIPT_LOOKBACK_BLOCKS` (default 10000). A lookup that found nothing is remembered,
+  so the next one only reads the blocks since. The lookback may be at most 100 pages (the
+  bundler refuses to start otherwise): one lookup is one node request per page, 10 with the
+  defaults.
+- **Past events** (run before every bundle): paged the same way, and the next run starts past the
+  tip it saw even when no event arrived. The live listener shares that start and never moves it
+  backward.
+- **No event on chain: the answer says where the operation is now.** `eth_getUserOperationReceipt`
+  answers `null` only while the operation is waiting in the mempool with no refused send, or
+  after this process saw its bundle mined and the event is not visible yet. Otherwise it answers
+  JSON-RPC error `-32004`, whose message starts with one word:
+  - `bundle_refused: <text>`: the last send was refused (the node's or the EntryPoint's own
+    words) and the operation is still in the mempool, to be tried with the next send.
+  - `op_dropped: <text>`: the operation left the mempool and will not be sent; send a new one.
+    The text says why: the EntryPoint's or the node's refusal, `no longer valid at bundling:
+    ...` (the usual end of a refused operation: its sponsor approval ran out), a banned
+    paymaster or factory, or a replacement. A refusal on record is never repeated as "still
+    waiting" once the operation has left the mempool.
+  - `op_unknown: ...`: this process has no record of the hash and found no event inside the
+    lookback. It is not a refusal. The record (4,096 operations) and the mempool are in memory,
+    so after a bundler restart every earlier operation that was not included answers this; an
+    operation whose bundle was already sent can still be included, any other must be sent again.
+
+  `data` is `{ userOpHash, reason, dropped, failures, known }` (`known` is false only for
+  `op_unknown`, whose `reason` is the word itself). Reason text is one line, at most 300
+  characters, and never carries a URL.
+- Every error answer carries an integer code (a provider error is answered as `-32603` with the
+  node's own words).
+
 Go-day steps (OWNER; with the identity deploy that carries `/membership/kyc-status`):
 
 ```bash

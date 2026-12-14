@@ -102,6 +102,20 @@ RUN (cd /tmp/citrate-ext && find . -type f) | while read -r f; do \
  && grep -q "citratePreflightParams(tx, await this.signer.getAddress())" packages/bundler/src/modules/BundleManager.ts \
  && grep -q "export \* from './CitrateGas'" packages/utils/src/index.ts \
  && rm -rf /tmp/citrate-ext /tmp/citrate-10-gas-limits.patch
+# Receipts and past events on a node that answers eth_getLogs for a bounded block range only
+# (ext/packages/bundler/src/CitrateOps.ts, copied above): one page of blocks per request, the
+# outcome of every send kept by userOpHash, and a receipt request for an operation whose bundle
+# was refused answers the reason (gate/tests/bundler-receipts.test.ts runs the same source).
+COPY patches/citrate-20-receipts.patch /tmp/citrate-20-receipts.patch
+RUN git apply --check /tmp/citrate-20-receipts.patch \
+ && git apply /tmp/citrate-20-receipts.patch \
+ && test -f packages/bundler/src/CitrateOps.ts \
+ && grep -q "citrateFindOpEvent<UserOperationEventEvent>(userOpHash" packages/bundler/src/UserOpMethodHandler.ts \
+ && grep -q "this.lastBlock = await citratePastEvents(" packages/bundler/src/modules/EventsManager.ts \
+ && grep -q "this.lastBlock = citrateNextScanStart(this.lastBlock, ev.blockNumber)" packages/bundler/src/modules/EventsManager.ts \
+ && grep -q "citrateNoReceiptAnswer(userOpHash, this.execManager.citrateInMempool(userOpHash))" packages/bundler/src/UserOpMethodHandler.ts \
+ && ! grep -q "queryFilter(this.entryPoint.filters.UserOperationEvent(userOpHash))" packages/bundler/src/UserOpMethodHandler.ts \
+ && rm -f /tmp/citrate-20-receipts.patch
 # Upstream uses bash in its prepack/postpack scripts; alpine ships sh-only.
 RUN apk add --no-cache bash
 # Yarn is the upstream's package manager.
