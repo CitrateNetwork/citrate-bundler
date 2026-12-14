@@ -17,7 +17,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { Redis } from 'ioredis';
 
-import { loadConfig, type GateConfig } from './config.js';
+import { gasSettingsReport, loadConfig, type GateConfig } from './config.js';
 import { validateApiKey, type RedisLike } from './apikeys.js';
 import { checkRateLimit, type RateLimitRedis } from './ratelimit.js';
 import { precheckUserOp, type RpcUserOpLike } from './precheck.js';
@@ -537,6 +537,8 @@ export function main(): void {
       upstream: config.upstreamUrl,
       requireApiKey: config.requireApiKey,
     });
+    const gas = gasSettingsReport(config);
+    log(gas.level, gas.msg, gas.fields);
   });
 }
 

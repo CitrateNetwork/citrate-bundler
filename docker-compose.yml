@@ -104,6 +104,8 @@ services:
       # (28M; below the bundler's 29M handleOps limit and the 30M block ceiling), and the most gas
       # the inner-call simulation names (the node's eth_call ceiling).
       GATE_MAX_SPONSORED_OP_GAS: ${GATE_MAX_SPONSORED_OP_GAS:-28000000}
+      # the bundler's own bundle limit: the gate refuses to start with a per-op cap above it
+      GATE_BUNDLE_GAS_LIMIT: ${BUNDLER_MAX_BUNDLE_GAS:-29000000}
       GATE_SIMULATION_GAS_CAP: ${GATE_SIMULATION_GAS_CAP:-50000000}
       GATE_ALERT_WEBHOOK_URL: ${GATE_ALERT_WEBHOOK_URL:-}
     expose:
@@ -162,6 +164,8 @@ services:
       # about 25M; bundle 29M, block 30M); the paymaster verification gas of an ordinary op and of
       # a membership mint (the paymaster hashes the whole callData); postOp gas; gas named on reads.
       SPONSOR_MAX_OP_GAS: ${SPONSOR_MAX_OP_GAS:-28000000}
+      # the bundler's own bundle limit: the sponsor refuses to start with a per-op cap above it
+      SPONSOR_BUNDLE_GAS_LIMIT: ${BUNDLER_MAX_BUNDLE_GAS:-29000000}
       SPONSOR_PM_VERIFICATION_GAS: ${SPONSOR_PM_VERIFICATION_GAS:-150000}
       SPONSOR_PM_VERIFICATION_GAS_MINT: ${SPONSOR_PM_VERIFICATION_GAS_MINT:-1250000}
       SPONSOR_PM_POSTOP_GAS: ${SPONSOR_PM_POSTOP_GAS:-0}

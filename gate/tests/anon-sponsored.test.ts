@@ -820,7 +820,7 @@ describe('REVIEWER-C3 follow-up: atomic first-sight decisions', () => {
 });
 
 describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
-  it('drops a sponsored first-op mint whose inner call reverts, simulated from the sender with the op callGasLimit', async () => {
+  it('drops a sponsored first-op mint whose inner call reverts, simulated from the sender with 63/64 of the op callGasLimit', async () => {
     simRevert = true;
     const r = await send(deployOp(90, { callData: execMint(), callGasLimit: '0x1312d00' }));
     expect(r.error?.code).toBe(-32521);
@@ -828,7 +828,7 @@ describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
     expect(upstreamMethods).toEqual([]);
     // the op's callGasLimit plus the intrinsic cost of the inner call's data (the node charges it
     // inside a top-level eth_call)
-    expect(simCalls.at(-1)).toEqual({ from: accountOf(creation(90)).toLowerCase(), to: MEMBER_SBT.toLowerCase(), gas: toHex(simulationGas(0x1312d00n, MINT_DATA)) });
+    expect(simCalls.at(-1)).toEqual({ from: accountOf(creation(90)).toLowerCase(), to: MEMBER_SBT.toLowerCase(), gas: toHex(simulationGas((0x1312d00n * 63n) / 64n, MINT_DATA)) });
     expect(simulationGas(0x1312d00n, MINT_DATA)).toBeGreaterThan(0x1312d00n + 21_000n);
     expect(metric('bundler_gate_sponsored_op_rejects_total').join()).toMatch(/reason="inner_revert"/);
   });

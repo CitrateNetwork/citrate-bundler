@@ -36,6 +36,25 @@ import { DEFAULT_READ_CALL_GAS, isPrivateHost, type PqTlsMode } from './chain.js
  */
 export const BLOCK_GAS_CEILING = 30_000_000;
 export const DEFAULT_MAX_OP_GAS = 28_000_000;
+/** The bundler's maxBundleGas (BUNDLER_MAX_BUNDLE_GAS; compose hands it over as SPONSOR_BUNDLE_GAS_LIMIT). */
+export const DEFAULT_BUNDLE_GAS_LIMIT = 29_000_000;
+/** Fixed gas the bundler gives a handleOps over its ops' limits, and the EntryPoint's own per-op overhead. */
+export const BUNDLE_GAS_OVERHEAD = 100_000n;
+export const INNER_GAS_OVERHEAD = 10_000n;
+
+const ceilDiv = (a: bigint, b: bigint): bigint => (a + b - 1n) / b;
+
+/**
+ * The handleOps gas limit the bundler gives a bundle of one op at `opGasCap` whose whole budget
+ * is its call (the worst case): the cap, the overheads, and the two 1/64ths the EntryPoint keeps
+ * back around the inner call. The same arithmetic as ext/packages/utils/src/CitrateGas.ts
+ * (citrateBundleGasNeed); a cap whose figure is above the block ceiling can never be included.
+ */
+export function oneOpBundleGas(opGasCap: bigint): bigint {
+  const inner = opGasCap + INNER_GAS_OVERHEAD;
+  const reserve = ceilDiv(ceilDiv(inner * 64n, 63n) * 64n, 63n) + 2n - inner;
+  return BUNDLE_GAS_OVERHEAD + opGasCap + INNER_GAS_OVERHEAD + reserve;
+}
 /** Paymaster verification gas of an ordinary op, and of a membership mint (its ~630 KB callData is hashed by the paymaster). */
 export const DEFAULT_PM_VERIFICATION_GAS = 150_000;
 export const DEFAULT_PM_VERIFICATION_GAS_MINT = 1_250_000;
@@ -95,6 +114,8 @@ export interface SponsorConfig {
    * 29M and the block ceiling 30M (one capped op plus the handleOps overhead fits).
    */
   maxOpGas: bigint;
+  /** SPONSOR_BUNDLE_GAS_LIMIT: the bundler's maxBundleGas; the per-op cap may not be above it. */
+  bundleGasLimit: bigint;
   /** Set only with SPONSOR_ATTESTOR_ACCOUNT; its own limit and cap, everyone else the global ones. */
   attestor: AttestorProfile | null;
 }
@@ -201,6 +222,7 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
     kycStatusUrl: (env.SPONSOR_KYC_STATUS_URL ?? '').trim() || null,
     kycSecretFile: (env.SPONSOR_KYC_STATUS_SECRET_FILE ?? '').trim() || null,
     maxOpGas: BigInt(int('SPONSOR_MAX_OP_GAS', DEFAULT_MAX_OP_GAS, 1_000_000, BLOCK_GAS_CEILING - 1)),
+    bundleGasLimit: BigInt(int('SPONSOR_BUNDLE_GAS_LIMIT', DEFAULT_BUNDLE_GAS_LIMIT, 1_000_000, BLOCK_GAS_CEILING - 1)),
   };
   // Owner decision 2026-12-09: a member mint is sponsored only after identity's KYC check, so a
   // rule that allows member mints needs the check configured (every environment: fail closed).
@@ -261,8 +283,41 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
   if (cfg.pmVerificationGasMint < cfg.pmVerificationGas) {
     errors.push('SPONSOR_PM_VERIFICATION_GAS_MINT must not be below SPONSOR_PM_VERIFICATION_GAS');
   }
+  if (cfg.maxOpGas > cfg.bundleGasLimit) {
+    errors.push(`SPONSOR_MAX_OP_GAS (${cfg.maxOpGas}) is above the bundle limit (${cfg.bundleGasLimit}, BUNDLER_MAX_BUNDLE_GAS): the bundler could never include such an op`);
+  } else if (oneOpBundleGas(cfg.maxOpGas) > BigInt(BLOCK_GAS_CEILING)) {
+    errors.push(`SPONSOR_MAX_OP_GAS (${cfg.maxOpGas}) cannot fit a block: one op at the cap needs a handleOps of ${oneOpBundleGas(cfg.maxOpGas)} gas, above the ${BLOCK_GAS_CEILING} ceiling`);
+  }
   if (errors.length > 0) {
     throw new Error('Refusing to start the paymaster sponsor with unsafe config:\n  - ' + errors.join('\n  - '));
   }
   return cfg;
+}
+
+/**
+ * The start-up line for the gas settings (the effective numbers). Warnings, said loudly:
+ * a per-op cap below what a membership mint declares (Core: 28,000,000) refuses every mint, and
+ * a postOp gas above zero is new behaviour at the first deploy whose compose passes it through.
+ */
+export function gasSettingsReport(cfg: SponsorConfig): { level: 'info' | 'warn'; event: string; fields: Record<string, string> } {
+  const fields: Record<string, string> = {
+    maxOpGas: cfg.maxOpGas.toString(),
+    bundleGasLimit: cfg.bundleGasLimit.toString(),
+    blockGasCeiling: String(BLOCK_GAS_CEILING),
+    oneOpBundleGas: oneOpBundleGas(cfg.maxOpGas).toString(),
+    mintOpGas: String(DEFAULT_MAX_OP_GAS),
+    pmVerificationGas: cfg.pmVerificationGas.toString(),
+    pmVerificationGasMint: cfg.pmVerificationGasMint.toString(),
+    pmPostOpGas: cfg.pmPostOpGas.toString(),
+    readCallGas: cfg.readCallGas.toString(),
+  };
+  const warnings: string[] = [];
+  if (cfg.maxOpGas < BigInt(DEFAULT_MAX_OP_GAS)) {
+    warnings.push(`SPONSOR_MAX_OP_GAS=${cfg.maxOpGas} is below the ${DEFAULT_MAX_OP_GAS} a membership mint declares: every mint will be refused here (op_gas_above_cap)`);
+  }
+  if (cfg.pmPostOpGas > 0n) {
+    warnings.push(`SPONSOR_PM_POSTOP_GAS=${cfg.pmPostOpGas} is above the default 0 and is signed into every op: check it is meant`);
+  }
+  if (warnings.length > 0) return { level: 'warn', event: 'sponsor.gas_settings', fields: { ...fields, warning: warnings.join('; ') } };
+  return { level: 'info', event: 'sponsor.gas_settings', fields };
 }

@@ -49,6 +49,36 @@ const EXEC_ABI = [
 export const DEFAULT_MAX_SPONSORED_OP_GAS = 28_000_000n;
 /** The producer's block gas limit: no op may ever be capped at or above it. */
 export const BLOCK_GAS_LIMIT = 30_000_000n;
+/** The bundler's maxBundleGas (BUNDLER_MAX_BUNDLE_GAS; compose hands it over as GATE_BUNDLE_GAS_LIMIT). */
+export const DEFAULT_BUNDLE_GAS_LIMIT = 29_000_000n;
+/** Fixed gas the bundler gives a handleOps over its ops' limits, and the EntryPoint's own per-op overhead. */
+export const BUNDLE_GAS_OVERHEAD = 100_000n;
+export const INNER_GAS_OVERHEAD = 10_000n;
+
+const ceilDiv = (a: bigint, b: bigint): bigint => (a + b - 1n) / b;
+
+/**
+ * The handleOps gas limit the bundler gives a bundle of one op at `opGasCap` whose whole budget
+ * is its call (the worst case): the cap, the overheads, and the two 1/64ths the EntryPoint keeps
+ * back around the inner call. The same arithmetic as ext/packages/utils/src/CitrateGas.ts
+ * (citrateBundleGasNeed); a cap whose figure is above the block ceiling can never be included.
+ */
+export function oneOpBundleGas(opGasCap: bigint): bigint {
+  const inner = opGasCap + INNER_GAS_OVERHEAD;
+  const reserve = ceilDiv(ceilDiv(inner * 64n, 63n) * 64n, 63n) + 2n - inner;
+  return BUNDLE_GAS_OVERHEAD + opGasCap + INNER_GAS_OVERHEAD + reserve;
+}
+
+/**
+ * Gas the account can hand the call it makes: an account forwards at most 63/64 of what it has
+ * (and it has at most the op's callGasLimit). The account's own cost before the call is not
+ * taken off (it grows with the call's data; no fixed figure is right), so this stays an upper
+ * bound, a tighter one.
+ */
+export function firstOpInnerGas(callGasLimit: bigint): bigint {
+  return (callGasLimit * 63n) / 64n;
+}
+
 /** The node's ceiling on the gas one eth_call may name (default of GATE_SIMULATION_GAS_CAP). */
 export const DEFAULT_SIMULATION_GAS_CAP = 50_000_000n;
 /** EVM intrinsic gas: a transaction (or top-level eth_call) before data, and per data byte. */
@@ -128,7 +158,7 @@ export async function simulateInnerCalls(
   const gas = qty(op.callGasLimit);
   if (!/^0x[0-9a-fA-F]{40}$/.test(sender) || gas === null) return { ok: false, kind: 'unavailable', reason: 'op not simulable' };
   if (callData === '0x') return { ok: true };
-  const gasHex = (data: string): string => `0x${simulationGas(gas, data, gasCap).toString(16)}`;
+  const gasHex = (data: string, callGas: bigint = gas): string => `0x${simulationGas(callGas, data, gasCap).toString(16)}`;
   const deploys = typeof op.factory === 'string' && op.factory !== '0x' && op.factory !== '';
   if (!deploys) return ethCall(rpcUrl, { from: entryPoint, to: sender, data: callData, gas: gasHex(callData) });
   let calls: { to: string; value: bigint; data: Hex }[];
@@ -142,7 +172,7 @@ export async function simulateInnerCalls(
     return { ok: false, kind: 'unavailable', reason: 'a first-op deploy whose callData is not execute/executeBatch' };
   }
   for (const c of calls) {
-    const v = await ethCall(rpcUrl, { from: sender, to: c.to, data: c.data, gas: gasHex(c.data), value: `0x${c.value.toString(16)}` });
+    const v = await ethCall(rpcUrl, { from: sender, to: c.to, data: c.data, gas: gasHex(c.data, firstOpInnerGas(gas)), value: `0x${c.value.toString(16)}` });
     if (!v.ok) return v;
   }
   return { ok: true };

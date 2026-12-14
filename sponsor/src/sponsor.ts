@@ -48,6 +48,7 @@ import {
   MAX_TX_DATA_BYTES,
   TOK1B_PAYMASTER_AND_DATA_BYTES,
   wholeOpBytes,
+  firstOpInnerGas,
   maxCostWei,
   packUserOp,
   parseRpcUserOp,
@@ -297,9 +298,9 @@ export function createSponsor(deps: SponsorDeps) {
     } else {
       const d = decodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, data: op.callData });
       if (d.functionName === 'execute') {
-        runs.push({ from: op.sender, to: d.args[0], value: d.args[1], data: d.args[2], gas: op.callGasLimit });
+        runs.push({ from: op.sender, to: d.args[0], value: d.args[1], data: d.args[2], gas: firstOpInnerGas(op.callGasLimit) });
       } else {
-        d.args[0].forEach((to, i) => runs.push({ from: op.sender, to, value: d.args[1][i] ?? 0n, data: d.args[2][i] ?? '0x', gas: op.callGasLimit }));
+        d.args[0].forEach((to, i) => runs.push({ from: op.sender, to, value: d.args[1][i] ?? 0n, data: d.args[2][i] ?? '0x', gas: firstOpInnerGas(op.callGasLimit) }));
       }
     }
     for (const r of runs) {

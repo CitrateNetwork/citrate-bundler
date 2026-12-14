@@ -56,6 +56,16 @@ export function intrinsicGas(data: Hex): bigint {
   return TX_BASE_GAS + zero * ZERO_BYTE_GAS + (bytes - zero) * NONZERO_BYTE_GAS;
 }
 
+/**
+ * Gas the account can hand the call it makes: an account forwards at most 63/64 of what it has
+ * (and it has at most the op's callGasLimit). The account's own cost before the call is not
+ * taken off (it grows with the call's data; no fixed figure is right), so a first-op simulation
+ * stays an upper bound, a tighter one.
+ */
+export function firstOpInnerGas(callGasLimit: bigint): bigint {
+  return (callGasLimit * 63n) / 64n;
+}
+
 export interface RpcUserOp {
   sender: Address;
   nonce: bigint;
