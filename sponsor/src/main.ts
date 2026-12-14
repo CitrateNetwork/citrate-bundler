@@ -10,7 +10,7 @@
 import { Redis } from 'ioredis';
 
 import { createChainReader, createRpc } from './chain.js';
-import { loadConfig } from './config.js';
+import { gasSettingsReport, loadConfig } from './config.js';
 import { createLogger } from './log.js';
 import { createSponsorServer } from './server.js';
 import { createSponsor } from './sponsor.js';
@@ -23,6 +23,8 @@ async function main(): Promise<void> {
   // CUT-339: never as root or as the gate/bundler uid; before any key file is opened.
   assertServiceUser(process.getuid?.());
   const config = loadConfig(process.env);
+  const gas = gasSettingsReport(config);
+  log(gas.level, gas.event, gas.fields);
   const key = loadSponsorKey(config.seedFile);
   const rpc = createRpc({ url: config.rpcUrl, tls: config.rpcTls, allowPlaintextLocal: config.rpcAllowPlaintextLocal });
   const chain = createChainReader(

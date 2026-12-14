@@ -81,20 +81,21 @@ index d99af50..c3a340d 100644
  
    async _getUserOperationEvent (userOpHash: string): Promise<UserOperationEventEvent> {
 diff --git a/packages/bundler/src/modules/BundleManager.ts b/packages/bundler/src/modules/BundleManager.ts
-index 0e90931..6ae2d22 100644
+index 0e90931..fedfb48 100644
 --- a/packages/bundler/src/modules/BundleManager.ts
 +++ b/packages/bundler/src/modules/BundleManager.ts
-@@ -11,7 +11,8 @@ import {
+@@ -11,7 +11,9 @@ import {
    StorageMap,
    mergeStorageMap,
    runContractScript,
 -  packUserOp, IEntryPoint, RpcError, ValidationErrors
 +  packUserOp, IEntryPoint, RpcError, ValidationErrors,
-+  CITRATE_GAS_DEFAULTS, CitrateGasSettings, citrateBundleGasLimit
++  CITRATE_GAS_DEFAULTS, CitrateGasSettings, citrateBundleGasLimit, citrateBundleGasNeed,
++  citratePreflightParams, citrateRevertData
  } from '@account-abstraction/utils'
  import { EventsManager } from './EventsManager'
  import { ErrorDescription } from '@ethersproject/abi/lib/interface'
-@@ -61,7 +62,9 @@ export class BundleManager {
+@@ -61,7 +63,9 @@ export class BundleManager {
      // in conditionalRpc: always put root hash (not specific storage slots) for "sender" entries
      readonly mergeToAccountRootHash: boolean = false,
      // Citrate TOK1B: handleOps carries zero fees and the beneficiary is never the signer
@@ -105,7 +106,7 @@ index 0e90931..6ae2d22 100644
    ) {
      this.provider = entryPoint.provider as JsonRpcProvider
      this.signer = entryPoint.signer as JsonRpcSigner
-@@ -108,6 +111,10 @@ export class BundleManager {
+@@ -108,9 +112,18 @@ export class BundleManager {
        const tx = await this.entryPoint.populateTransaction.handleOps(userOps.map(packUserOp), beneficiary, {
          type: 2,
          nonce: await this.signer.getTransactionCount(),
@@ -116,6 +117,33 @@ index 0e90931..6ae2d22 100644
          ...fees
        })
        tx.chainId = this.provider._network.chainId
++      // Citrate: pre-flight. With an explicit gas limit the signer asks the node for no estimate,
++      // so nothing else runs the bundle before it is mined. One eth_call of the same handleOps
++      // with the same gas: a bundle the EntryPoint refuses throws here with FailedOp, and the
++      // catch below removes that operation and blames its entity. Nothing is sent.
++      await this.provider.send('eth_call', citratePreflightParams(tx, await this.signer.getAddress()))
+       let ret: string
+       if (this.conditionalRpc) {
+         const signedTx = await this.signer.signTransaction(tx)
+@@ -146,6 +159,8 @@ export class BundleManager {
+           const jsonbody = JSON.parse(body)
+           data = jsonbody.error.data?.data ?? jsonbody.error.data
+         }
++        // Citrate: the pre-flight's error carries its revert data one level up
++        if (typeof data !== 'string') data = citrateRevertData(e)
+ 
+         parsedError = this.entryPoint.interface.parseError(data)
+       } catch (e1) {
+@@ -315,6 +330,9 @@ export class BundleManager {
+       }
+       mergeStorageMap(storageMap, validationResult.storageMap)
+ 
++      // Citrate: a bundle is only as large as one block can run. An operation that would take
++      // the handleOps gas limit past the block ceiling waits for the next bundle.
++      if (bundle.length > 0 && citrateBundleGasNeed([...bundle, entry.userOp], this.citrateGas) > this.citrateGas.citrateBlockGasCeiling) continue
+       const opBytes = citrateOpBytes(entry.userOp)
+       const big = opBytes > CITRATE_MAX_BUNDLE_DATA
+       if (big && bundle.length > 0) continue
 diff --git a/packages/bundler/src/modules/ExecutionManager.ts b/packages/bundler/src/modules/ExecutionManager.ts
 index 6920987..421db1d 100644
 --- a/packages/bundler/src/modules/ExecutionManager.ts

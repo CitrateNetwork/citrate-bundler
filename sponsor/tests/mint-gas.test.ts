@@ -19,14 +19,17 @@ import { PQ_ACCOUNT_EXEC_ABI } from '../src/calldata-policy.js';
 import { createChainReader, DEFAULT_READ_CALL_GAS, type RpcRequest } from '../src/chain.js';
 import {
   BLOCK_GAS_CEILING,
+  DEFAULT_BUNDLE_GAS_LIMIT,
   DEFAULT_MAX_OP_GAS,
   DEFAULT_PM_VERIFICATION_GAS,
   DEFAULT_PM_VERIFICATION_GAS_MINT,
   MAX_PM_VERIFICATION_GAS,
+  gasSettingsReport,
+  oneOpBundleGas,
 } from '../src/config.js';
 import { createLogger } from '../src/log.js';
 import { createSponsor, SponsorError } from '../src/sponsor.js';
-import { intrinsicGas, type PackedUserOp } from '../src/userop.js';
+import { firstOpInnerGas, intrinsicGas, type PackedUserOp } from '../src/userop.js';
 import {
   accountOf,
   CHAIN_ID,
@@ -136,6 +139,64 @@ describe('the numbers are named settings with one default each', () => {
   });
 });
 
+describe('the per-op cap is held against the bundle limit and the block ceiling at start', () => {
+  it('defaults agree: cap 28M, bundle limit 29M, block 30M; one op at the cap fits a block', () => {
+    expect(DEFAULT_BUNDLE_GAS_LIMIT).toBe(29_000_000);
+    expect(testConfig().bundleGasLimit).toBe(29_000_000n);
+    // 28M + 100k + 10k + two 1/64ths of (28M + 10k)
+    expect(oneOpBundleGas(28_000_000n)).toBe(29_006_267n);
+    expect(oneOpBundleGas(29_000_000n)).toBeGreaterThan(BigInt(BLOCK_GAS_CEILING));
+  });
+
+  it('refuses a cap above the bundle limit, and a cap whose one-op bundle cannot fit a block', () => {
+    expect(() => testConfig({ SPONSOR_MAX_OP_GAS: '29000001' })).toThrow(/SPONSOR_MAX_OP_GAS .* above the bundle limit/);
+    expect(() => testConfig({ SPONSOR_MAX_OP_GAS: '28500000', SPONSOR_BUNDLE_GAS_LIMIT: '28000000' })).toThrow(/above the bundle limit/);
+    expect(() => testConfig({ SPONSOR_MAX_OP_GAS: '29000000' })).toThrow(/cannot fit a block/);
+    expect(testConfig({ SPONSOR_MAX_OP_GAS: '28900000' }).maxOpGas).toBe(28_900_000n);
+  });
+
+  it('refuses a bundle limit at or above the block ceiling', () => {
+    expect(() => testConfig({ SPONSOR_BUNDLE_GAS_LIMIT: String(BLOCK_GAS_CEILING) })).toThrow(/SPONSOR_BUNDLE_GAS_LIMIT/);
+    expect(testConfig({ SPONSOR_BUNDLE_GAS_LIMIT: '29500000' }).bundleGasLimit).toBe(29_500_000n);
+  });
+
+  it('compose hands the sponsor the bundler\'s own bundle limit (one name in the host settings)', () => {
+    expect(COMPOSE).toContain('SPONSOR_BUNDLE_GAS_LIMIT: ${BUNDLER_MAX_BUNDLE_GAS:-29000000}');
+  });
+});
+
+describe('the gas settings are said at start', () => {
+  it('one line with the effective numbers', () => {
+    const r = gasSettingsReport(testConfig());
+    expect(r.level).toBe('info');
+    expect(r.event).toBe('sponsor.gas_settings');
+    expect(r.fields).toEqual({
+      maxOpGas: '28000000',
+      bundleGasLimit: '29000000',
+      blockGasCeiling: '30000000',
+      oneOpBundleGas: '29006267',
+      mintOpGas: '28000000',
+      pmVerificationGas: '150000',
+      pmVerificationGasMint: '1250000',
+      pmPostOpGas: '0',
+      readCallGas: '50000000',
+    });
+  });
+
+  it('a pinned cap below what a membership mint declares is a warning that says so', () => {
+    const r = gasSettingsReport(testConfig({ SPONSOR_MAX_OP_GAS: '24000000' }));
+    expect(r.level).toBe('warn');
+    expect(r.fields.warning).toMatch(/SPONSOR_MAX_OP_GAS=24000000 is below the 28000000 a membership mint declares/);
+    expect(r.fields.warning).toMatch(/every mint will be refused/);
+  });
+
+  it('postOp gas above zero is a warning: compose now passes the setting through, so it takes effect', () => {
+    const r = gasSettingsReport(testConfig({ SPONSOR_PM_POSTOP_GAS: '50000' }));
+    expect(r.level).toBe('warn');
+    expect(r.fields.warning).toMatch(/SPONSOR_PM_POSTOP_GAS=50000/);
+  });
+});
+
 describe('paymaster verification gas follows the op', () => {
   it('a membership mint is answered and signed with the mint setting', { timeout: BIG_OP_TIMEOUT_MS }, async () => {
     const { sponsor, chain, op, ctx } = setup();
@@ -236,6 +297,11 @@ describe('chain reads name their gas', () => {
     expect(BigInt((calls[1]!.params[0] as { gas: string }).gas)).toBe(121_000n);
     await reader.simulate({ from: accountOf(creation(7)), to: MEMBER_SBT, data, gas: 45_000_000n });
     expect(BigInt((calls[2]!.params[0] as { gas: string }).gas)).toBe(DEFAULT_READ_CALL_GAS);
+  });
+
+  it('the account forwards at most 63/64 of its gas to the call it makes', () => {
+    expect(firstOpInnerGas(6_400_000n)).toBe(6_300_000n);
+    expect(firstOpInnerGas(200_000n)).toBe(196_875n);
   });
 
   it('prices data like a transaction', () => {

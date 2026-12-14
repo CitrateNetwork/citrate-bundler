@@ -101,19 +101,58 @@ export function citrateSimulationGas (dataHex: string, op: CitrateOpGasFields, s
 }
 
 /**
- * The gas limit of one handleOps transaction: the operations' own limits, the 1/64th the
- * EntryPoint keeps back from each inner call, and the fixed overhead; never above the block
- * ceiling (the node refuses such a transaction, so it could never be included).
+ * Gas the EntryPoint needs on top of `inner` (callGasLimit + postOp gas + its own 10,000) before
+ * it runs one operation. EntryPoint v0.7 runs the operation in a call to itself, which forwards
+ * all but 1/64th, and inside that call requires gasleft * 63 / 64 >= inner (else AA95 and the
+ * whole bundle reverts). So two 1/64ths are kept back, not one: the gas before the self-call
+ * must be at least inner * (64/63)^2.
+ */
+export function citrateInnerCallReserve (inner: number): number {
+  const insideSelfCall = Math.ceil(inner * 64 / 63)
+  const beforeSelfCall = Math.ceil(insideSelfCall * 64 / 63)
+  // one more unit per division: the EVM rounds both of its divisions down
+  return beforeSelfCall + 2 - inner
+}
+
+/**
+ * The gas limit of one handleOps transaction: the operations' own limits, what the EntryPoint
+ * keeps back around each inner call (citrateInnerCallReserve), and the fixed overhead; never
+ * above the block ceiling (the node refuses such a transaction, so it could never be included).
+ * A sum that the ceiling cuts short may leave an operation short: the pre-flight call made with
+ * this same limit before the send (citratePreflightParams) then fails and nothing is sent.
  */
 export function citrateBundleGasLimit (ops: CitrateOpGasFields[], settings: CitrateGasSettings): number {
+  return Math.min(settings.citrateBlockGasCeiling, citrateBundleGasNeed(ops, settings))
+}
+
+/** What citrateBundleGasLimit would be with no block ceiling: a bundle whose need is above the ceiling cannot run. */
+export function citrateBundleGasNeed (ops: CitrateOpGasFields[], settings: CitrateGasSettings): number {
   if (ops.length === 0) throw new Error('a bundle needs at least one operation')
   let total = settings.citrateBundleGasOverhead
   for (const op of ops) {
     const inner = citrateGasNumber(op.callGasLimit, 'callGasLimit') +
       citrateGasNumber(op.paymasterPostOpGasLimit, 'paymasterPostOpGasLimit') + CITRATE_INNER_GAS_OVERHEAD
-    total += citrateOpGasLimit(op) + CITRATE_INNER_GAS_OVERHEAD + Math.ceil(inner / 63)
+    total += citrateOpGasLimit(op) + CITRATE_INNER_GAS_OVERHEAD + citrateInnerCallReserve(inner)
   }
-  return Math.min(settings.citrateBlockGasCeiling, total)
+  return total
+}
+
+/**
+ * The eth_call that runs a populated handleOps transaction before it is sent: the same data, the
+ * same sender and the same explicit gas limit. With an explicit limit the signer asks the node for
+ * no estimate, so this call is the only run of the bundle before it is mined: a bundle the
+ * EntryPoint refuses fails here with FailedOp(opIndex, reason) and is never sent.
+ */
+export function citratePreflightParams (
+  tx: { to?: string, data?: any, gasLimit?: any },
+  from: string
+): [{ from: string, to: string, data: string, gas: string }, string] {
+  if (typeof tx.to !== 'string' || typeof tx.data !== 'string' || tx.gasLimit == null) {
+    throw new Error('pre-flight needs a transaction with to, data and an explicit gasLimit')
+  }
+  const gas = citrateGasNumber(tx.gasLimit, 'gasLimit')
+  if (gas <= 0) throw new Error('pre-flight needs a positive gasLimit')
+  return [{ from, to: tx.to, data: tx.data, gas: '0x' + gas.toString(16) }, 'latest']
 }
 
 /** The text of a node or provider error, without assuming any shape (bounded). */

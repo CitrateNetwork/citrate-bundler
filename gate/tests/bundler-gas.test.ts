@@ -16,11 +16,14 @@ import { describe, expect, it } from 'vitest';
 import {
   CITRATE_GAS_DEFAULTS,
   citrateBundleGasLimit,
+  citrateBundleGasNeed,
   citrateErrorText,
   citrateGasNumber,
   citrateGasSettings,
+  citrateInnerCallReserve,
   citrateIntrinsicGas,
   citrateOpGasLimit,
+  citratePreflightParams,
   citrateRevertData,
   citrateSimulationGas,
 } from '../../ext/packages/utils/src/CitrateGas.js';
@@ -126,8 +129,8 @@ describe('the handleOps gas limit', () => {
   it('a mint bundle fits the block: over the sum of its limits, at most the 30M ceiling', () => {
     const limit = citrateBundleGasLimit([MINT_OP], CITRATE_GAS_DEFAULTS);
     const sum = citrateOpGasLimit(MINT_OP);
-    // limits + 100k overhead + 10k inner overhead + ceil((call + postOp + 10k) / 63)
-    expect(limit).toBe(sum + 100_000 + 10_000 + Math.ceil(10_110_000 / 63));
+    // limits + 100k overhead + 10k inner overhead + what the EntryPoint keeps back around the inner call
+    expect(limit).toBe(sum + 100_000 + 10_000 + citrateInnerCallReserve(10_110_000));
     expect(limit).toBeGreaterThan(sum);
     expect(limit).toBeLessThanOrEqual(30_000_000);
     // what the node answered for the same bundle on the devnet was above the ceiling (refused)
@@ -144,13 +147,136 @@ describe('the handleOps gas limit', () => {
   it('adds every operation of a multi-op bundle', () => {
     const one = citrateBundleGasLimit([SMALL_OP], CITRATE_GAS_DEFAULTS);
     const two = citrateBundleGasLimit([SMALL_OP, SMALL_OP], CITRATE_GAS_DEFAULTS);
-    expect(one).toBe(910_000 + 100_000 + 10_000 + Math.ceil(210_000 / 63));
-    expect(two - one).toBe(910_000 + 10_000 + Math.ceil(210_000 / 63));
+    expect(one).toBe(910_000 + 100_000 + 10_000 + citrateInnerCallReserve(210_000));
+    expect(two - one).toBe(910_000 + 10_000 + citrateInnerCallReserve(210_000));
   });
 
   it('refuses an empty bundle and a malformed limit', () => {
     expect(() => citrateBundleGasLimit([], CITRATE_GAS_DEFAULTS)).toThrow(/at least one/);
     expect(() => citrateBundleGasLimit([{ callGasLimit: 'x' }], CITRATE_GAS_DEFAULTS)).toThrow(/callGasLimit/);
+  });
+});
+
+/**
+ * EntryPoint v0.7, one operation. The verification phase and the data may use every unit the
+ * operation declared for them, and the bundle's fixed overhead is spent too. The operation then
+ * runs in a call the EntryPoint makes to itself (all but 1/64th is forwarded), and inside that
+ * call the EntryPoint requires gasleft * 63 / 64 >= callGasLimit + postOp gas + 10000, or the
+ * whole bundle reverts (AA95). Returns what is left over that requirement (negative: it reverts).
+ */
+function innerCallRoom(op: { preVerificationGas: number; verificationGasLimit: number; callGasLimit: number; paymasterVerificationGasLimit: number; paymasterPostOpGasLimit?: number }, limit: number): number {
+  const spentBefore = op.preVerificationGas + op.verificationGasLimit + op.paymasterVerificationGasLimit + CITRATE_GAS_DEFAULTS.citrateBundleGasOverhead;
+  const insideSelfCall = Math.floor(((limit - spentBefore) * 63) / 64);
+  const need = op.callGasLimit + (op.paymasterPostOpGasLimit ?? 0) + 10_000;
+  return Math.floor((insideSelfCall * 63) / 64) - need;
+}
+
+describe('the handleOps limit leaves the EntryPoint what it requires before each operation', () => {
+  /** A mint as Core declares it at the cap: 28,000,000 in total, about 12.8M of it the call. */
+  const MINT_AT_CAP = { preVerificationGas: 11_660_000, verificationGasLimit: 2_300_000, callGasLimit: 12_790_000, paymasterVerificationGasLimit: 1_250_000 };
+  /** A large call with tight limits everywhere else: 28,000,000 in total, 25M of it the call. */
+  const LARGE_CALL = { preVerificationGas: 1_500_000, verificationGasLimit: 1_350_000, callGasLimit: 25_000_000, paymasterVerificationGasLimit: 150_000 };
+
+  it('the reserve is two 1/64ths: gas before the self-call of at least inner * (64/63)^2', () => {
+    for (const inner of [10_000, 210_000, 10_110_000, 12_800_000, 25_010_000, 29_000_000]) {
+      const before = inner + citrateInnerCallReserve(inner);
+      // the EVM's own arithmetic, both divisions rounded down
+      expect(Math.floor((Math.floor((before * 63) / 64) * 63) / 64)).toBeGreaterThanOrEqual(inner);
+      // and not a loose figure: under 3.3 % of the inner gas (two 1/63rds are 3.2 %) plus rounding
+      expect(citrateInnerCallReserve(inner)).toBeLessThan(Math.ceil(inner * 0.033) + 4);
+      // one 1/64th alone is not enough
+      expect(Math.floor((Math.floor(((inner + Math.ceil(inner / 63)) * 63) / 64) * 63) / 64)).toBeLessThan(inner);
+    }
+  });
+
+  it('a mint at the 28M cap: the requirement holds with every declared unit spent, under the block ceiling', () => {
+    expect(citrateOpGasLimit(MINT_AT_CAP)).toBe(28_000_000);
+    const limit = citrateBundleGasLimit([MINT_AT_CAP], CITRATE_GAS_DEFAULTS);
+    expect(limit).toBeLessThan(30_000_000);
+    expect(innerCallRoom(MINT_AT_CAP, limit)).toBeGreaterThanOrEqual(0);
+  });
+
+  it('a 25M call with tight limits at the 28M cap: the requirement holds, under the block ceiling', () => {
+    expect(citrateOpGasLimit(LARGE_CALL)).toBe(28_000_000);
+    const limit = citrateBundleGasLimit([LARGE_CALL], CITRATE_GAS_DEFAULTS);
+    expect(limit).toBeLessThan(30_000_000);
+    expect(innerCallRoom(LARGE_CALL, limit)).toBeGreaterThanOrEqual(0);
+    // with one 1/64th only, the same operation is several hundred thousand short
+    const oneReserve = 28_000_000 + 100_000 + 10_000 + Math.ceil(25_010_000 / 63);
+    expect(innerCallRoom(LARGE_CALL, oneReserve)).toBeLessThan(-300_000);
+  });
+
+  it('holds for the second operation of a bundle and with postOp gas', () => {
+    const withPostOp = { ...SMALL_OP, paymasterPostOpGasLimit: 100_000 };
+    const one = citrateBundleGasLimit([withPostOp], CITRATE_GAS_DEFAULTS);
+    expect(innerCallRoom(withPostOp, one)).toBeGreaterThanOrEqual(0);
+    const two = citrateBundleGasLimit([LARGE_CALL, withPostOp], { ...CITRATE_GAS_DEFAULTS, citrateBlockGasCeiling: 60_000_000 });
+    // after the first operation used everything it may, the second still has its own share
+    expect(innerCallRoom(withPostOp, two - (citrateBundleGasLimit([LARGE_CALL], CITRATE_GAS_DEFAULTS) - CITRATE_GAS_DEFAULTS.citrateBundleGasOverhead))).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe('a bundle is only as large as one block can run', () => {
+  const HALF = { preVerificationGas: 1_000_000, verificationGasLimit: 1_000_000, callGasLimit: 12_000_000, paymasterVerificationGasLimit: 150_000 };
+
+  it('the need is the uncapped sum; the limit is the need, at most the ceiling', () => {
+    const need = citrateBundleGasNeed([HALF, HALF], CITRATE_GAS_DEFAULTS);
+    expect(need).toBe(100_000 + 2 * (14_150_000 + 10_000 + citrateInnerCallReserve(12_010_000)));
+    expect(need).toBeLessThan(30_000_000);
+    expect(citrateBundleGasLimit([HALF, HALF], CITRATE_GAS_DEFAULTS)).toBe(need);
+    const three = citrateBundleGasNeed([HALF, HALF, SMALL_OP], CITRATE_GAS_DEFAULTS);
+    expect(three).toBeGreaterThan(30_000_000);
+    expect(citrateBundleGasLimit([HALF, HALF, SMALL_OP], CITRATE_GAS_DEFAULTS)).toBe(30_000_000);
+  });
+
+  it('the patch leaves an operation for the next bundle when adding it would pass the ceiling', () => {
+    const s = addedIn('packages/bundler/src/modules/BundleManager.ts');
+    expect(s).toContain('if (bundle.length > 0 && citrateBundleGasNeed([...bundle, entry.userOp], this.citrateGas) > this.citrateGas.citrateBlockGasCeiling) continue');
+  });
+});
+
+describe('the bundle is run once before it is sent (pre-flight)', () => {
+  const tx = { to: '0x0000000071727De22E5E9d8BAf0edAc6f37da032', data: '0x765e827f' + '00'.repeat(64), gasLimit: { toString: () => '28523456' }, type: 2, nonce: 7 };
+  const FROM = '0x00000000000000000000000000000000000000b1';
+
+  it('is an eth_call of the same handleOps: same data, same sender, same explicit gas, at the latest block', () => {
+    const [call, block] = citratePreflightParams(tx, FROM);
+    expect(call).toEqual({ from: FROM, to: tx.to, data: tx.data, gas: '0x' + (28_523_456).toString(16) });
+    expect(block).toBe('latest');
+  });
+
+  it('refuses a transaction without an explicit gas limit, a target or data (nothing is sent on a guess)', () => {
+    expect(() => citratePreflightParams({ to: tx.to, data: tx.data }, FROM)).toThrow(/explicit gasLimit/);
+    expect(() => citratePreflightParams({ data: tx.data, gasLimit: 1 }, FROM)).toThrow(/explicit gasLimit/);
+    expect(() => citratePreflightParams({ to: tx.to, gasLimit: 1 }, FROM)).toThrow(/explicit gasLimit/);
+    expect(() => citratePreflightParams({ to: tx.to, data: tx.data, gasLimit: 0 }, FROM)).toThrow(/positive/);
+    expect(() => citratePreflightParams({ to: tx.to, data: tx.data, gasLimit: 'lots' }, FROM)).toThrow(/gasLimit/);
+  });
+
+  it('the refusal of the call carries FailedOp where the bundler reads it (the node answers data on the error)', () => {
+    // FailedOp(uint256,string) selector 0x220266b6, as the node returns it on an eth_call error
+    const failedOp = '0x220266b6' + '00'.repeat(31) + '00' + '00'.repeat(31) + '40' + '00'.repeat(31) + '04' + '41413935' + '00'.repeat(28);
+    const asProviderSendThrows = Object.assign(new Error('execution reverted'), { code: -32000, data: failedOp });
+    expect(citrateRevertData(asProviderSendThrows)).toBe(failedOp);
+    expect(citrateRevertData({ error: { code: -32000, message: 'execution reverted', data: failedOp } })).toBe(failedOp);
+    expect(citrateRevertData(new Error('ECONNRESET'))).toBeUndefined();
+  });
+
+  it('the patch makes the call after the limit is set and before anything is signed or sent', () => {
+    const s = addedIn('packages/bundler/src/modules/BundleManager.ts');
+    expect(s).toContain("await this.provider.send('eth_call', citratePreflightParams(tx, await this.signer.getAddress()))");
+    expect(s).toContain("if (typeof data !== 'string') data = citrateRevertData(e)");
+    // order in the patched file: limit, pre-flight, then the two send paths
+    const whole = PATCH.split(/^diff --git /m).find((p) => p.startsWith('a/packages/bundler/src/modules/BundleManager.ts '))!;
+    const at = (needle: string): number => {
+      const i = whole.indexOf(needle);
+      expect(i, needle).toBeGreaterThan(-1);
+      return i;
+    };
+    expect(at('gasLimit: citrateBundleGasLimit(userOps, this.citrateGas),')).toBeLessThan(at('citratePreflightParams(tx,'));
+    expect(at('citratePreflightParams(tx,')).toBeLessThan(at('let ret: string'));
+    // the image build fails closed when the call is missing
+    expect(DOCKERFILE).toContain('grep -q "citratePreflightParams(tx, await this.signer.getAddress())"');
   });
 });
 
@@ -264,6 +390,26 @@ describe('the bundler config carries the settings (entrypoint, compose)', () => 
     const cfg = r.cfg as { maxBundleGas: number; citrateBlockGasCeiling: number; citrateBundleGasOverhead: number };
     expect(cfg.maxBundleGas).toBeGreaterThanOrEqual(28_000_000 + 1_000_000);
     expect(cfg.maxBundleGas + cfg.citrateBundleGasOverhead).toBeLessThanOrEqual(cfg.citrateBlockGasCeiling);
+  });
+
+  it('says the effective numbers at start, and the largest per-op cap that still fits a block', () => {
+    const r = runEntrypoint({});
+    expect(r.status).toBe(0);
+    const line = r.stdout.split('\n').find((l) => l.startsWith('[MINT-GAS] settings:'));
+    expect(line, r.stdout).toBeDefined();
+    expect(line).toContain('block ceiling 30000000');
+    expect(line).toContain('bundle limit 29000000');
+    expect(line).toContain('overhead 100000');
+    expect(line).toContain('simulation cap 50000000');
+    const m = /largest per-op cap that fits a block (\d+)/.exec(line!);
+    expect(m).not.toBeNull();
+    const cap = Number(m![1]);
+    // the gate's and the sponsor's default (28M) is under it, and an op at that cap does fit
+    expect(cap).toBeGreaterThanOrEqual(28_000_000);
+    expect(cap).toBeLessThanOrEqual(29_000_000);
+    expect(citrateBundleGasNeed([{ callGasLimit: cap }], CITRATE_GAS_DEFAULTS)).toBeLessThanOrEqual(30_000_000);
+    // and it is not a loose figure: 20,000 more does not fit
+    expect(citrateBundleGasNeed([{ callGasLimit: cap + 20_000 }], CITRATE_GAS_DEFAULTS)).toBeGreaterThan(30_000_000);
   });
 
   it('each number is a setting', () => {

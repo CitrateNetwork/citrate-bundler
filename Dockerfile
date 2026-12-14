@@ -99,6 +99,7 @@ RUN (cd /tmp/citrate-ext && find . -type f) | while read -r f; do \
  && git apply --check /tmp/citrate-10-gas-limits.patch \
  && git apply /tmp/citrate-10-gas-limits.patch \
  && grep -q "gasLimit: citrateBundleGasLimit(userOps, this.citrateGas)" packages/bundler/src/modules/BundleManager.ts \
+ && grep -q "citratePreflightParams(tx, await this.signer.getAddress())" packages/bundler/src/modules/BundleManager.ts \
  && grep -q "export \* from './CitrateGas'" packages/utils/src/index.ts \
  && rm -rf /tmp/citrate-ext /tmp/citrate-10-gas-limits.patch
 # Receipts and past events on a node that answers eth_getLogs for a bounded block range only

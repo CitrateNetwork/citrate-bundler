@@ -147,6 +147,17 @@ if [ "${BUNDLER_BLOCK_GAS_CEILING}" -gt "${BUNDLER_SIMULATION_GAS_CAP}" ]; then
   echo "  (a bundle that fits a block must also fit a simulation)." >&2
   exit 1
 fi
+# Said at every start (R33-5): the effective numbers, and the largest per-op cap whose own
+# one-op handleOps still fits a block (cap + overhead + 10000 + the two 1/64ths the EntryPoint
+# keeps back around the inner call). The gate and the sponsor refuse to start above it.
+citrate_gas_cap_fit="$(( (BUNDLER_BLOCK_GAS_CEILING - BUNDLER_BUNDLE_GAS_OVERHEAD - 10000) * 3969 / 4096 - 10004 ))"
+if [ "${citrate_gas_cap_fit}" -gt "${BUNDLER_MAX_BUNDLE_GAS}" ]; then
+  citrate_gas_cap_fit="${BUNDLER_MAX_BUNDLE_GAS}"
+fi
+echo "[MINT-GAS] settings: block ceiling ${BUNDLER_BLOCK_GAS_CEILING}, bundle limit ${BUNDLER_MAX_BUNDLE_GAS}, overhead ${BUNDLER_BUNDLE_GAS_OVERHEAD}, simulation cap ${BUNDLER_SIMULATION_GAS_CAP}, largest per-op cap that fits a block ${citrate_gas_cap_fit} (GATE_MAX_SPONSORED_OP_GAS and SPONSOR_MAX_OP_GAS must not exceed it; a membership mint declares 28000000)."
+if [ "${citrate_gas_cap_fit}" -lt 28000000 ]; then
+  echo "WARNING [MINT-GAS]: with these settings no operation of 28000000 gas fits a block: every membership mint will be refused." >&2
+fi
 
 mkdir -p "${CFG_DIR}"
 

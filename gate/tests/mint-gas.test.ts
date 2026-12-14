@@ -3,17 +3,22 @@
  * (lead 2026-12-14), and the inner-call simulation names the op's callGasLimit plus the intrinsic
  * cost of the call's data, never above GATE_SIMULATION_GAS_CAP.
  */
+import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { encodeFunctionData, type Hex } from 'viem';
 
-import { loadConfig } from '../src/config.js';
+import { gasSettingsReport, loadConfig } from '../src/config.js';
 import {
   BLOCK_GAS_LIMIT,
   DEFAULT_MAX_SPONSORED_OP_GAS,
+  DEFAULT_BUNDLE_GAS_LIMIT,
   DEFAULT_SIMULATION_GAS_CAP,
+  firstOpInnerGas,
   intrinsicGas,
+  oneOpBundleGas,
   simulateInnerCalls,
   simulationGas,
 } from '../src/inner-sim.js';
@@ -43,6 +48,64 @@ describe('gate gas defaults', () => {
     expect(() => loadConfig({ ...BASE, GATE_SIMULATION_GAS_CAP: '27999999' })).toThrow(/GATE_SIMULATION_GAS_CAP/);
     expect(() => loadConfig({ ...BASE, GATE_SIMULATION_GAS_CAP: '50000001' })).toThrow(/GATE_SIMULATION_GAS_CAP/);
     expect(() => loadConfig({ ...BASE, GATE_SIMULATION_GAS_CAP: 'max' })).toThrow(/GATE_SIMULATION_GAS_CAP/);
+  });
+});
+
+describe('the per-op cap is held against the bundle limit and the block ceiling at start', () => {
+  it('defaults agree: cap 28M, bundle limit 29M, block 30M', () => {
+    expect(DEFAULT_BUNDLE_GAS_LIMIT).toBe(29_000_000n);
+    expect(loadConfig(BASE).bundleGasLimit).toBe(29_000_000n);
+  });
+
+  it('the handleOps limit of one op at the cap: cap + overhead + what the EntryPoint keeps back', () => {
+    // 28M + 100k + 10k + two 1/64ths of (28M + 10k): fits the 30M block
+    const g = oneOpBundleGas(28_000_000n);
+    expect(g).toBeGreaterThan(28_000_000n + 110_000n + (28_010_000n * 2n) / 64n);
+    expect(g).toBeLessThan(BLOCK_GAS_LIMIT);
+    // the same figure as the bundler computes for an op whose whole budget is its call
+    expect(g).toBe(29_006_267n);
+    expect(oneOpBundleGas(29_000_000n)).toBeGreaterThan(BLOCK_GAS_LIMIT);
+  });
+
+  it('refuses a cap above the bundle limit, and a cap whose one-op bundle cannot fit a block', () => {
+    expect(() => loadConfig({ ...BASE, GATE_MAX_SPONSORED_OP_GAS: '29000001' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS .* above the bundle limit/);
+    expect(() => loadConfig({ ...BASE, GATE_MAX_SPONSORED_OP_GAS: '28500000', GATE_BUNDLE_GAS_LIMIT: '28000000' })).toThrow(/above the bundle limit/);
+    expect(() => loadConfig({ ...BASE, GATE_MAX_SPONSORED_OP_GAS: '29000000' })).toThrow(/cannot fit a block/);
+    expect(loadConfig({ ...BASE, GATE_MAX_SPONSORED_OP_GAS: '28900000' }).maxSponsoredOpGas).toBe(28_900_000n);
+  });
+
+  it('refuses a bundle limit at or above the block ceiling, or one that is not a number', () => {
+    expect(() => loadConfig({ ...BASE, GATE_BUNDLE_GAS_LIMIT: '30000000' })).toThrow(/GATE_BUNDLE_GAS_LIMIT/);
+    expect(() => loadConfig({ ...BASE, GATE_BUNDLE_GAS_LIMIT: 'big' })).toThrow(/GATE_BUNDLE_GAS_LIMIT/);
+    expect(loadConfig({ ...BASE, GATE_BUNDLE_GAS_LIMIT: '29500000' }).bundleGasLimit).toBe(29_500_000n);
+  });
+
+  it('compose hands the gate the bundler\'s own bundle limit (one name in the host settings)', () => {
+    const compose = readFileSync(resolve(__dirname, '..', '..', 'docker-compose.yml'), 'utf8');
+    expect(compose).toContain('GATE_BUNDLE_GAS_LIMIT: ${BUNDLER_MAX_BUNDLE_GAS:-29000000}');
+  });
+});
+
+describe('the gas settings are said at start', () => {
+  it('one line with the effective numbers', () => {
+    const r = gasSettingsReport(loadConfig(BASE));
+    expect(r.level).toBe('info');
+    expect(r.fields).toEqual({
+      maxSponsoredOpGas: '28000000',
+      bundleGasLimit: '29000000',
+      blockGasLimit: '30000000',
+      simulationGasCap: '50000000',
+      oneOpBundleGas: '29006267',
+      mintOpGas: '28000000',
+    });
+  });
+
+  it('a pinned cap below what a membership mint declares is a warning that says so', () => {
+    const r = gasSettingsReport(loadConfig({ ...BASE, GATE_MAX_SPONSORED_OP_GAS: '24000000' }));
+    expect(r.level).toBe('warn');
+    expect(r.msg).toMatch(/GATE_MAX_SPONSORED_OP_GAS=24000000 is below the 28000000 a membership mint declares/);
+    expect(r.msg).toMatch(/every mint will be refused/);
+    expect(gasSettingsReport(loadConfig({ ...BASE, GATE_MAX_SPONSORED_OP_GAS: '28000000' })).level).toBe('info');
   });
 });
 
@@ -95,14 +158,22 @@ describe('simulateInnerCalls on the wire', () => {
     expect(seen).toEqual([{ from: ENTRY_POINT, to: SENDER, gas: hex(10_100_000n + intrinsicGas(callData)) }]);
   });
 
-  it('a first-op deploy: each inner call with callGasLimit + that call\'s own data cost', async () => {
+  it('the account forwards at most 63/64 of its gas to the call it makes', () => {
+    expect(firstOpInnerGas(6_400_000n)).toBe(6_300_000n);
+    expect(firstOpInnerGas(10_100_000n)).toBe(9_942_187n);
+    expect(firstOpInnerGas(63n)).toBe(62n);
+    expect(firstOpInnerGas(0n)).toBe(0n);
+  });
+
+  it('a first-op deploy: each inner call with 63/64 of the callGasLimit + that call\'s own data cost', async () => {
     seen.length = 0;
     const callData = encodeFunctionData({ abi: EXEC_ABI, functionName: 'execute', args: [SBT, 0n, PROOF] });
     const v = await simulateInnerCalls(url, ENTRY_POINT, { sender: SENDER, factory: '0xfac7000000000000000000000000000000000001', callData, callGasLimit: hex(10_100_000n) });
     expect(v).toEqual({ ok: true });
     expect(seen).toHaveLength(1);
     expect(seen[0]!.from).toBe(SENDER);
-    expect(seen[0]!.gas).toBe(hex(10_100_000n + intrinsicGas(PROOF)));
+    // never the whole callGasLimit: on chain the call is made by the account, which cannot forward it all
+    expect(seen[0]!.gas).toBe(hex(9_942_187n + intrinsicGas(PROOF)));
   });
 
   it('the cap bounds what is named', async () => {

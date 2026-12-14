@@ -396,13 +396,37 @@ calldata alone costs about 10M). Three limits must nest, each a named setting:
 | `SPONSOR_READ_CALL_GAS` | 50000000 | sponsor | gas named on every chain read |
 
 Rules the services enforce at start: the bundler refuses `BUNDLER_MAX_BUNDLE_GAS` +
-`BUNDLER_BUNDLE_GAS_OVERHEAD` above the ceiling and a ceiling above the simulation cap; the gate
-and the sponsor refuse a per-op cap at or above 30M. Keep the per-op caps (28M) below
-`BUNDLER_MAX_BUNDLE_GAS` (29M), or a capped op can never be bundled. What the bundler does with
-them: every simulation names its gas (the data's intrinsic cost plus the op's own limits, at most
-the simulation cap); `handleOps` carries an explicit gas limit (the ops' limits, the 1/64th the
-EntryPoint keeps back, the overhead; at most the ceiling); the gate and the sponsor add the
-data's intrinsic cost to the callGasLimit when they simulate an inner call.
+`BUNDLER_BUNDLE_GAS_OVERHEAD` above the ceiling and a ceiling above the simulation cap. The gate
+and the sponsor are handed the bundler's `BUNDLER_MAX_BUNDLE_GAS` by compose (as
+`GATE_BUNDLE_GAS_LIMIT` and `SPONSOR_BUNDLE_GAS_LIMIT`; set the one bundler name only) and refuse
+to start when their per-op cap is above it, or when one op at the cap could not fit a block (the
+cap, the overhead, 10000, and the two 1/64ths the EntryPoint keeps back: 28M gives a `handleOps`
+of 29,006,267; the largest cap that fits a 30M block is about 28.95M).
+
+Each service says its effective gas numbers at start: the bundler one `[MINT-GAS] settings:`
+line, the gate `bundler gate gas settings`, the sponsor `sponsor.gas_settings`. A per-op cap
+below the 28,000,000 a membership mint declares is logged as a WARNING that says every mint will
+be refused (a host `.env` that still pins the old 24000000 starts, and refuses mints: read the
+start log after every deploy).
+
+**Two sponsor settings take effect for the first time at this deploy.** Compose did not pass
+`SPONSOR_PM_VERIFICATION_GAS` and `SPONSOR_PM_POSTOP_GAS` through before; it does now. A value
+that has sat unused in the host `.env` becomes live: check both names before the deploy. An
+ordinary value above `SPONSOR_PM_VERIFICATION_GAS_MINT` refuses the start; a postOp value above
+zero is signed into every op (the sponsor logs a WARNING for it), and the identity service
+refuses a sponsor answer whose postOp gas is above 100,000.
+
+What the bundler does with the numbers: every simulation names its gas (the data's intrinsic
+cost plus the op's own limits, at most the simulation cap). `handleOps` carries an explicit gas
+limit (the ops' limits, what the EntryPoint keeps back around each inner call, the overhead; at
+most the ceiling), and because an explicit limit means the node is asked for no estimate, the
+bundler first runs the same `handleOps` once as an `eth_call` with the same gas: a bundle the
+EntryPoint refuses is not sent, the refused op is removed with the EntryPoint's reason, and the
+rest go in the next bundle. An op that would take a bundle past the block ceiling waits for the
+next bundle. The gate and the sponsor add the data's intrinsic cost to the callGasLimit when
+they simulate an inner call, and for a first op (the account is deployed by the same op) they
+name 63/64 of the callGasLimit, which is the most the account can forward. The account's own
+cost before its call is not taken off, so that simulation is still an upper bound.
 `SPONSOR_MAX_COST_PER_OP_WEI` and the on-chain `maxCostPerOp` must cover 28M gas at the soak fee
 (5e16 wei covers it up to about 1.78 gwei).
 
@@ -476,6 +500,41 @@ The FL coordinator's chain writes leave as UserOps from two block-0 PQAccounts
 - Funding (aligned with citrate-pqc#31): both FL accounts are **unfunded at genesis**. Any bond the
   coordinator posts during the soak comes from Treasury by a governance vote; until then
   `fl-post-payout` has nothing to move and the sponsored path covers the zero-value calls.
+
+### How allow rules are chosen (order does not matter)
+
+`SPONSOR_ALLOW_RULES` is a set, not a sequence:
+
+- A rule whose `senders` name the sender decides its calls before a `members` or unscoped rule
+  that matches the same call. A service account's rule can be listed anywhere.
+- Two rules that would decide the same call for the same sender (the same selector on the same
+  target, or two native-transfer rules, both for every sender or sharing a named sender) refuse
+  the start with `rules "a" and "b" both match ...`. Give them different selectors, targets or
+  senders, or merge them.
+- A native-transfer rule scoped to `senders` must carry `maxValueWei`, the most value its calls
+  move in one op (a batch cannot multiply it). Over the cap: `transfer_value_above_cap`.
+- `limitPerHour` (1 to 10000, only with `senders`) is the hourly sponsorship limit of those
+  accounts instead of `SPONSOR_ACCOUNT_LIMIT_PER_HOUR`. An account named in any rule's `senders`
+  (and the attestor account) is counted per account and source address; every other account is
+  counted per account.
+
+A service account that pays a fixed amount to member accounts (starter grant):
+
+```json
+{ "name": "starter-faucet", "nativeTransfer": true, "senders": ["<the paying PQAccount>"],
+  "maxValueWei": "<the amount of one payment, in wei>", "limitPerHour": <payments per hour> }
+```
+
+Before changing the rules on a host, load the new list once where it cannot hurt: the sponsor
+refuses to start on a list it accepted before if two rules overlap or a `senders` transfer rule
+has no `maxValueWei`. In a checkout with the sponsor built (`sponsor/`, Node 24, `npm ci && npm
+run build`), with the candidate list in `SPONSOR_ALLOW_RULES`:
+
+```bash
+node -e "import('./dist/calldata-policy.js').then(m => console.log(m.parseAllowRules(process.env.SPONSOR_ALLOW_RULES).map(r => r.name)))"
+```
+
+It prints the rule names, or the refusal with the two rule names.
 
 ### Member sends and FL join/withdraw (PQ-SEND, Citrate Core 0.6.1)
 

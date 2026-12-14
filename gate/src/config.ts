@@ -10,7 +10,7 @@
 import { getAddress, isAddress, type Address } from 'viem';
 
 import type { AnonSponsoredConfig } from './anon-sponsored.js';
-import { BLOCK_GAS_LIMIT, DEFAULT_MAX_SPONSORED_OP_GAS, DEFAULT_SIMULATION_GAS_CAP } from './inner-sim.js';
+import { BLOCK_GAS_LIMIT, DEFAULT_BUNDLE_GAS_LIMIT, DEFAULT_MAX_SPONSORED_OP_GAS, DEFAULT_SIMULATION_GAS_CAP, oneOpBundleGas } from './inner-sim.js';
 import type { PaymasterKind } from './precheck.js';
 
 export interface GateConfig {
@@ -85,6 +85,35 @@ export interface GateConfig {
    * node's own ceiling for a call; default 50M).
    */
   simulationGasCap?: bigint;
+  /**
+   * GATE_BUNDLE_GAS_LIMIT: the bundler's maxBundleGas (compose passes BUNDLER_MAX_BUNDLE_GAS;
+   * default 29M). The per-op cap may not be above it.
+   */
+  bundleGasLimit?: bigint;
+}
+
+/**
+ * The start-up line for the gas settings (the effective numbers). A per-op cap below what a
+ * membership mint declares (Core: 28,000,000) is a warning: the gate would refuse every mint.
+ */
+export function gasSettingsReport(config: GateConfig): { level: 'info' | 'warn'; msg: string; fields: Record<string, string> } {
+  const cap = config.maxSponsoredOpGas ?? DEFAULT_MAX_SPONSORED_OP_GAS;
+  const fields = {
+    maxSponsoredOpGas: cap.toString(),
+    bundleGasLimit: (config.bundleGasLimit ?? DEFAULT_BUNDLE_GAS_LIMIT).toString(),
+    blockGasLimit: BLOCK_GAS_LIMIT.toString(),
+    simulationGasCap: (config.simulationGasCap ?? DEFAULT_SIMULATION_GAS_CAP).toString(),
+    oneOpBundleGas: oneOpBundleGas(cap).toString(),
+    mintOpGas: DEFAULT_MAX_SPONSORED_OP_GAS.toString(),
+  };
+  if (cap < DEFAULT_MAX_SPONSORED_OP_GAS) {
+    return {
+      level: 'warn',
+      msg: `bundler gate gas settings: GATE_MAX_SPONSORED_OP_GAS=${cap} is below the ${DEFAULT_MAX_SPONSORED_OP_GAS} a membership mint declares: every mint will be refused here (op_gas_above_cap)`,
+      fields,
+    };
+  }
+  return { level: 'info', msg: 'bundler gate gas settings', fields };
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
@@ -160,6 +189,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
       `Refusing to start the bundler gate: GATE_MAX_SPONSORED_OP_GAS must be an integer in [1000000, ${BLOCK_GAS_LIMIT - 1n}] (got "${capRaw}")`,
     );
   }
+  const bundleRaw = (env.GATE_BUNDLE_GAS_LIMIT ?? '').trim();
+  const bundleGasLimit = bundleRaw === '' ? DEFAULT_BUNDLE_GAS_LIMIT : /^[0-9]{1,9}$/.test(bundleRaw) ? BigInt(bundleRaw) : -1n;
+  if (bundleGasLimit < 1_000_000n || bundleGasLimit >= BLOCK_GAS_LIMIT) {
+    throw new Error(
+      `Refusing to start the bundler gate: GATE_BUNDLE_GAS_LIMIT (the bundler's BUNDLER_MAX_BUNDLE_GAS) must be an integer in [1000000, ${BLOCK_GAS_LIMIT - 1n}] (got "${bundleRaw}")`,
+    );
+  }
+  if (maxSponsoredOpGas > bundleGasLimit) {
+    throw new Error(
+      `Refusing to start the bundler gate: GATE_MAX_SPONSORED_OP_GAS (${maxSponsoredOpGas}) is above the bundle limit (${bundleGasLimit}, BUNDLER_MAX_BUNDLE_GAS): the bundler could never include such an op`,
+    );
+  }
+  if (oneOpBundleGas(maxSponsoredOpGas) > BLOCK_GAS_LIMIT) {
+    throw new Error(
+      `Refusing to start the bundler gate: GATE_MAX_SPONSORED_OP_GAS (${maxSponsoredOpGas}) cannot fit a block: one op at the cap needs a handleOps of ${oneOpBundleGas(maxSponsoredOpGas)} gas, above the ${BLOCK_GAS_LIMIT} ceiling`,
+    );
+  }
   const simRaw = (env.GATE_SIMULATION_GAS_CAP ?? '').trim();
   const simulationGasCap = simRaw === '' ? DEFAULT_SIMULATION_GAS_CAP : /^[0-9]{1,9}$/.test(simRaw) ? BigInt(simRaw) : -1n;
   if (simulationGasCap < maxSponsoredOpGas || simulationGasCap > DEFAULT_SIMULATION_GAS_CAP) {
@@ -201,6 +247,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     ...(anonSponsored ? { anonSponsored } : {}),
     maxSponsoredOpGas,
     simulationGasCap,
+    bundleGasLimit,
     ipLimitPerMinute: intEnv(env.GATE_IP_LIMIT_PER_MINUTE, 60),
     keyLimitPerMinute: intEnv(env.GATE_KEY_LIMIT_PER_MINUTE, 600),
     precheckFailOpen: (env.GATE_PRECHECK_FAIL_OPEN ?? 'false') === 'true',
