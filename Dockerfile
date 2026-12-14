@@ -116,6 +116,17 @@ RUN git apply --check /tmp/citrate-20-receipts.patch \
  && grep -q "citrateNoReceiptAnswer(userOpHash, this.execManager.citrateInMempool(userOpHash))" packages/bundler/src/UserOpMethodHandler.ts \
  && ! grep -q "queryFilter(this.entryPoint.filters.UserOperationEvent(userOpHash))" packages/bundler/src/UserOpMethodHandler.ts \
  && rm -f /tmp/citrate-20-receipts.patch
+# The bundle gas limit and one operation (ext/packages/utils/src/CitrateGas.ts, copied above):
+# an operation that is above maxBundleGas by itself is refused when it is submitted, and where a
+# bundle is filled it leaves the mempool and the loop goes on, so it never waits in front of
+# other operations (gate/tests/bundler-bundle-limit.test.ts runs the same source).
+COPY patches/citrate-30-bundle-gas-limit.patch /tmp/citrate-30-bundle-gas-limit.patch
+RUN git apply --check /tmp/citrate-30-bundle-gas-limit.patch \
+ && git apply /tmp/citrate-30-bundle-gas-limit.patch \
+ && grep -q "export function citrateBundleGasRefusal" packages/utils/src/CitrateGas.ts \
+ && grep -q "const citrateAlone = citrateBundleGasRefusal(" packages/bundler/src/modules/BundleManager.ts \
+ && grep -q "this.citrateRequireBundleRoom(validationResult.returnInfo.preOpGas, userOp.callGasLimit)" packages/bundler/src/modules/ExecutionManager.ts \
+ && rm -f /tmp/citrate-30-bundle-gas-limit.patch
 # Upstream uses bash in its prepack/postpack scripts; alpine ships sh-only.
 RUN apk add --no-cache bash
 # Yarn is the upstream's package manager.

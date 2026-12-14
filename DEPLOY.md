@@ -422,6 +422,16 @@ to start when their per-op cap is above it, or when one op at the cap could not 
 cap, the overhead, 10000, and the two 1/64ths the EntryPoint keeps back: 28M gives a `handleOps`
 of 29,006,267; the largest cap that fits a 30M block is about 28.95M).
 
+One operation against the bundle limit (`patches/citrate-30-bundle-gas-limit.patch`): the bundler
+compares the gas an operation's validation used plus its `callGasLimit` with
+`BUNDLER_MAX_BUNDLE_GAS`. An operation above it by itself fits no bundle, so
+`eth_sendUserOperation` refuses it (JSON-RPC error `-32602`, the message names both numbers) and
+it never enters the mempool. If such an operation is met while a bundle is filled it leaves the
+mempool (`eth_getUserOperationReceipt` then answers `op_dropped` with the same words) and the
+operations behind it are still bundled. An operation that fits a bundle, only not the current
+one, keeps its place and goes first in the next. A sponsored operation is capped at 28M by the
+gate and the sponsor, so it is never refused by this rule under the default 29M.
+
 Each service says its effective gas numbers at start: the bundler one `[MINT-GAS] settings:`
 line, the gate `bundler gate gas settings`, the sponsor `sponsor.gas_settings`. A per-op cap
 below the 28,000,000 a membership mint declares is logged as a WARNING that says every mint will

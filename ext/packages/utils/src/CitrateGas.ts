@@ -138,6 +138,39 @@ export function citrateBundleGasNeed (ops: CitrateOpGasFields[], settings: Citra
 }
 
 /**
+ * The figure the bundle gas limit (maxBundleGas) is compared with for one operation: the gas its
+ * validation used (preOpGas, which contains preVerificationGas) plus its callGasLimit. A value
+ * that is not a gas quantity (absent, negative, beyond a safe integer) gives Infinity, so it is
+ * above every limit.
+ */
+export function citrateOpBundleGas (preOpGas: any, callGasLimit: any): number {
+  if (preOpGas == null || callGasLimit == null) return Infinity
+  try {
+    const sum = citrateGasNumber(preOpGas, 'preOpGas') + citrateGasNumber(callGasLimit, 'callGasLimit')
+    return Number.isSafeInteger(sum) ? sum : Infinity
+  } catch (_) {
+    return Infinity
+  }
+}
+
+/**
+ * Why an operation whose own figure is `opGas` can be in no bundle, or undefined when it can.
+ * One bundle holds operations up to maxBundleGas in total, so an operation above it alone never
+ * fits. It is refused when it is submitted, and if it is ever met while a bundle is filled it
+ * leaves the mempool and the operations behind it are still looked at: such an operation never
+ * waits in front of others.
+ */
+export function citrateBundleGasRefusal (opGas: number, maxBundleGas: number): string | undefined {
+  if (!Number.isSafeInteger(maxBundleGas) || maxBundleGas <= 0) {
+    throw new Error(`maxBundleGas must be a positive integer (got ${String(maxBundleGas)})`)
+  }
+  const counted = Number.isSafeInteger(opGas) && opGas >= 0
+  if (counted && opGas <= maxBundleGas) return undefined
+  const figure = counted ? String(opGas) : 'not a gas quantity this bundler can count'
+  return `the operation alone is above the bundle gas limit: validation gas plus callGasLimit is ${figure}, one bundle carries at most ${maxBundleGas}; send it with a lower callGasLimit`
+}
+
+/**
  * The eth_call that runs a populated handleOps transaction before it is sent: the same data, the
  * same sender and the same explicit gas limit. With an explicit limit the signer asks the node for
  * no estimate, so this call is the only run of the bundle before it is mined: a bundle the

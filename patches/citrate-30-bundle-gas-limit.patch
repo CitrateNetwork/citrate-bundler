@@ -1,0 +1,71 @@
+diff --git a/packages/bundler/src/modules/BundleManager.ts b/packages/bundler/src/modules/BundleManager.ts
+index 9a3477f..52523ae 100644
+--- a/packages/bundler/src/modules/BundleManager.ts
++++ b/packages/bundler/src/modules/BundleManager.ts
+@@ -13,7 +13,7 @@ import {
+   runContractScript,
+   packUserOp, IEntryPoint, RpcError, ValidationErrors, getUserOpHash, citrateErrorText,
+   CITRATE_GAS_DEFAULTS, CitrateGasSettings, citrateBundleGasLimit, citrateBundleGasNeed,
+-  citratePreflightParams, citrateRevertData
++  citratePreflightParams, citrateRevertData, citrateBundleGasRefusal, citrateOpBundleGas
+ } from '@account-abstraction/utils'
+ import { EventsManager } from './EventsManager'
+ import { citrateOps } from '../CitrateOps'
+@@ -312,6 +312,16 @@ export class BundleManager {
+       // which means we could "cram" more UserOps into a bundle.
+       const userOpGasCost = BigNumber.from(validationResult.returnInfo.preOpGas).add(entry.userOp.callGasLimit)
+       const newTotalGas = totalGas.add(userOpGasCost)
++      // Citrate: an operation above the bundle gas limit by itself can be in no bundle. It leaves
++      // the mempool with its reason and the loop goes on to the next operation. An operation
++      // that fits a bundle, only not this one, closes this bundle as before and keeps its place.
++      const citrateAlone = citrateBundleGasRefusal(citrateOpBundleGas(validationResult.returnInfo.preOpGas, entry.userOp.callGasLimit), this.maxBundleGas)
++      if (citrateAlone != null) {
++        citrateOps.noteDropped(entry.userOpHash, citrateAlone)
++        this.mempoolManager.removeUserOp(entry.userOp)
++        console.warn(`Dropped an operation no bundle can carry sender=${entry.userOp.sender} nonce=${String(entry.userOp.nonce)}`)
++        continue
++      }
+       if (newTotalGas.gt(this.maxBundleGas)) {
+         break
+       }
+diff --git a/packages/bundler/src/modules/ExecutionManager.ts b/packages/bundler/src/modules/ExecutionManager.ts
+index 878ac23..cd0f5b9 100644
+--- a/packages/bundler/src/modules/ExecutionManager.ts
++++ b/packages/bundler/src/modules/ExecutionManager.ts
+@@ -1,7 +1,7 @@
+ import Debug from 'debug'
+ import { Mutex } from 'async-mutex'
+ import { ValidationManager } from '@account-abstraction/validation-manager'
+-import { CITRATE_GAS_DEFAULTS, CitrateGasSettings, packUserOp, UserOperation } from '@account-abstraction/utils'
++import { CITRATE_GAS_DEFAULTS, CitrateGasSettings, citrateBundleGasRefusal, citrateOpBundleGas, packUserOp, RpcError, UserOperation, ValidationErrors } from '@account-abstraction/utils'
+ import { clearInterval } from 'timers'
+ 
+ import { BundleManager, SendBundleReturn } from './BundleManager'
+@@ -33,6 +33,14 @@ export class ExecutionManager {
+   ) {
+   }
+ 
++  /** Citrate: throws the refusal of an operation whose own gas figure is above the bundle gas limit. */
++  citrateRequireBundleRoom (preOpGas: any, callGasLimit: any): void {
++    const refusal = citrateBundleGasRefusal(citrateOpBundleGas(preOpGas, callGasLimit), this.bundleManager.maxBundleGas)
++    if (refusal != null) {
++      throw new RpcError(refusal, ValidationErrors.InvalidFields)
++    }
++  }
++
+   /** Citrate: whether the mempool holds the operation right now. */
+   citrateInMempool (userOpHash: string): boolean {
+     const hash = userOpHash.toLowerCase()
+@@ -48,7 +56,12 @@ export class ExecutionManager {
+     await this.mutex.runExclusive(async () => {
+       debug('sendUserOperation')
+       this.validationManager.validateInputParameters(userOp, entryPointInput)
++      // Citrate: an operation that alone is above the bundle gas limit is refused here with its
++      // reason and never enters the mempool. Checked on its declared figures before anything is
++      // simulated (validation uses at least preVerificationGas), then on what validation used.
++      this.citrateRequireBundleRoom(userOp.preVerificationGas, userOp.callGasLimit)
+       const validationResult = await this.validationManager.validateUserOp(userOp, undefined)
++      this.citrateRequireBundleRoom(validationResult.returnInfo.preOpGas, userOp.callGasLimit)
+       const userOpHash = await this.validationManager.entryPoint.getUserOpHash(packUserOp(userOp), { gasLimit: this.citrateGas.citrateSimulationGasCap })
+       await this.depositManager.checkPaymasterDeposit(userOp)
+       this.mempoolManager.addUserOp(userOp,
