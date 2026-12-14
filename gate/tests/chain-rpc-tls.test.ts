@@ -234,6 +234,26 @@ describe('tripwires: one transport for the chain RPC', () => {
     for (const f of ['precheck.ts', 'inner-sim.ts', 'anon-sponsored.ts']) expect(read(f)).toContain('chainRpcPost(');
   });
 
+  it('every chain method a gate source sends goes through chainRpcPost or the client built on it', () => {
+    // Method names also appear in allow-lists and comparisons; a SEND is a call whose first or
+    // third argument is the method literal. Any new one must be one of these two shapes.
+    const code = (f: string) =>
+      read(f)
+        .split('\n')
+        .filter((l) => !/^\s*(\*|\/\/|\/\*)/.test(l))
+        .join('\n');
+    const sends: string[] = [];
+    for (const f of sources.filter((x) => x !== 'pq-rpc.ts' && x !== 'chain-rpc.ts')) {
+      for (const m of code(f).match(/[A-Za-z_.]+\((?:\s*[A-Za-z_.]+,)?\s*'eth_(?:call|getCode|getBalance|chainId|getBlockByNumber|getLogs|getTransactionReceipt|getTransactionCount|estimateGas|gasPrice|sendRawTransaction)'/g) ?? []) {
+        sends.push(`${f}: ${m.replace(/\s+/g, ' ')}`);
+      }
+    }
+    expect(sends.length).toBeGreaterThanOrEqual(7);
+    for (const s of sends) expect(s).toMatch(/: (chainRpcPost\((rpcUrl|chainRpcUrl), |rpc\()'eth_/);
+    // The one local client in anon-sponsored.ts is chainRpcPost with the configured URL.
+    expect(read('anon-sponsored.ts')).toContain('body = await chainRpcPost(chainRpcUrl, method, params, CHAIN_CALL_TIMEOUT_MS);');
+  });
+
   it('gate/src/pq-rpc.ts is byte-identical to sponsor/src/pq-rpc.ts', () => {
     const sponsor = readFileSync(join(here, '..', '..', 'sponsor', 'src', 'pq-rpc.ts'), 'utf8');
     expect(read('pq-rpc.ts')).toBe(sponsor);
