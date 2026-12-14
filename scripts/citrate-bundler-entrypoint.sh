@@ -229,11 +229,22 @@ if [ "${BUNDLER_UNSAFE}" = "true" ]; then
   UNSAFE_FLAG="--unsafe"
 fi
 
-LAUNCH="node dist/src/exec.js --config ${CFG_DIR}/bundler.config.json ${UNSAFE_FLAG} --auto"
+# PQ-TLS: the bundler process always starts under this preload. It makes every TLS connection the
+# process opens (its chain RPC reads and sends) TLS 1.3 with the hybrid X25519MLKEM768 group
+# only; an endpoint that does not offer the group is refused. Plain http (a local devnet RPC)
+# is not affected. The path is fixed: there is no setting that leaves the preload out.
+PQ_TLS_PRELOAD=/usr/local/lib/citrate/pq-tls-preload.cjs
+
+LAUNCH="node --require ${PQ_TLS_PRELOAD} dist/src/exec.js --config ${CFG_DIR}/bundler.config.json ${UNSAFE_FLAG} --auto"
 
 if [ "${CITRATE_ENTRYPOINT_DRY_RUN:-}" = "1" ]; then
   echo "DRY_RUN launch: ${LAUNCH}"
   exit 0
+fi
+
+if [ ! -r "${PQ_TLS_PRELOAD}" ]; then
+  echo "FATAL [PQ-TLS]: ${PQ_TLS_PRELOAD} is missing from this image; the bundler does not start without it." >&2
+  exit 1
 fi
 
 cd /app/packages/bundler

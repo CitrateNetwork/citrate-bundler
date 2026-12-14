@@ -203,8 +203,35 @@ offering only the hybrid `X25519MLKEM768` group, the same transport file the spo
 - Before deploying, check the endpoint from the bundler host (read-only handshake, prints the
   negotiated group; needs OpenSSL 3.5 or the gate image):
   `docker run --rm node:24-alpine node -e "require('tls').connect({host:'rpc.citrate.ai',port:443,servername:'rpc.citrate.ai',minVersion:'TLSv1.3',ecdhCurve:'X25519MLKEM768'},function(){console.log(this.getEphemeralKeyInfo());this.end()}).on('error',e=>{console.error('REFUSED',e.message);process.exit(1)})"`
-- Not covered here: the eth-infinitism bundler process makes its own connection to the same RPC
-  (`NETWORK`), with its own TLS stack.
+- The eth-infinitism bundler process makes its own connection to the same RPC (`NETWORK`):
+  see the next section.
+
+## Bundler process chain RPC transport (2026-12-15)
+
+The bundler process itself (not the gate) reads and sends on the chain RPC named by
+`BUNDLER_NETWORK_RPC`: the pre-flight before a bundle is sent, the paged event scan, receipt
+lookups and the sends. From this version that hop is TLS 1.3 with the hybrid `X25519MLKEM768`
+group only, for the whole process. The entrypoint always starts it under
+`/usr/local/lib/citrate/pq-tls-preload.cjs`; there is no setting for it and nothing to add to
+`.env`.
+
+What changes for a deploy:
+
+- **The image must be rebuilt** (`docker compose build bundler`): the runtime base is now pinned
+  to `node:22.24.0-alpine` and the image carries the preload file. An old image keeps the old
+  behaviour until it is rebuilt.
+- **The RPC endpoint must offer the group.** Check before the deploy, from the host, with the
+  gate's probe in the section above, or with:
+  `docker compose run --rm --no-deps --entrypoint node bundler --require /usr/local/lib/citrate/pq-tls-preload.cjs -e "require('https').get(process.argv[1], (r) => { console.log('OK', r.statusCode); r.resume(); }).on('error', (e) => { console.log('REFUSED', e.code || e.message); process.exit(1); })" "$BUNDLER_NETWORK_RPC"`
+  `OK` with any status means the handshake completed. `REFUSED` means the endpoint did not
+  offer the group: do not deploy this version against it.
+- **If the endpoint stops offering the group later**, the bundler stays up but every chain read
+  and send fails at the handshake: operations are not bundled and receipt lookups return
+  errors. The log shows TLS handshake failures from the provider. Fix the endpoint, or run the
+  previous image (`## Rollback`). There is no switch that turns the rule off.
+- **Start-up refusals** are printed as `FATAL [PQ-TLS]`: the preload file is missing from the
+  image, or the Node runtime in the image does not have the group.
+- A plain-http RPC (a local devnet) is not TLS and is not affected.
 
 ## Paymaster sponsorship service (TOK1B soak, 2026-12-09)
 

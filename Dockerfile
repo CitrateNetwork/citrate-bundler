@@ -12,7 +12,7 @@
 #
 # Multi-stage:
 #  1. builder — clone upstream + yarn install + tsc → dist/
-#  2. runtime — node:22-alpine + dist + production deps only
+#  2. runtime — node:22.24.0-alpine + dist + production deps only
 
 ARG BUNDLER_REPO=https://github.com/eth-infinitism/bundler.git
 # Pinned to the tip of releases/v0.7 as of 2026-09-06
@@ -183,7 +183,11 @@ RUN yarn hardhat-compile || true
 RUN yarn lerna-tsc
 
 # ---- 2. runtime ----
-FROM node:22-alpine AS runtime
+# Pinned to the patch release (PQ-TLS): the bundler process requires the hybrid X25519MLKEM768
+# TLS group for its chain RPC hop, which needs a Node built on OpenSSL 3.5 or later. 22.24.0 is
+# the release the running container was read at (OpenSSL 3.5.10). A floating `22` tag could
+# resolve to another build; scripts/pq-tls-preload.cjs stops the process if the group is missing.
+FROM node:22.24.0-alpine AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 
@@ -206,6 +210,8 @@ COPY --chown=root:root scripts/citrate-bundler-entrypoint.sh /usr/local/bin/citr
 # installed a tool the script never uses AND the `|| true` masked a failed
 # chmod — both removed.
 RUN chmod 0755 /usr/local/bin/citrate-bundler-entrypoint.sh
+COPY --chown=root:root scripts/pq-tls-preload.cjs /usr/local/lib/citrate/pq-tls-preload.cjs
+RUN chmod 0644 /usr/local/lib/citrate/pq-tls-preload.cjs
 
 EXPOSE 3000
 
