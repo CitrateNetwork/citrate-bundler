@@ -25,7 +25,7 @@ import { decodeFunctionData, encodeFunctionData, getAddress, hexToBytes, isAddre
 
 import { checkAccountOrigin, isCloneOf, parseCreationContext } from './account-origin.js';
 import { hasMemberMint, memberMintRecipients, type KycChecker } from './kyc-check.js';
-import { checkCalls, PQ_ACCOUNT_EXEC_ABI, usesMemberRule } from './calldata-policy.js';
+import { checkCalls, PQ_ACCOUNT_EXEC_ABI, senderLimitPerHour, usesMemberRule } from './calldata-policy.js';
 import { type ChainReader, type PaymasterState } from './chain.js';
 import { type SponsorConfig } from './config.js';
 import { hitRate, reserveBudget, type LimitsRedis } from './limits.js';
@@ -308,6 +308,21 @@ export function createSponsor(deps: SponsorDeps) {
     }
   }
 
+  /**
+   * The hourly bucket a signed request is counted in. An account named in a rule's `senders` (a
+   * service account) and the attestor account are counted per account AND source address, with
+   * the rule's own limitPerHour when it sets one; every other account is counted per account.
+   */
+  function accountBucket(sender: Address, clientIp: string): [string, string, { limit: number; windowSec: number }] {
+    const attestor = config.attestor && isAddressEqual(sender, config.attestor.account) ? config.attestor : null;
+    const named = senderLimitPerHour(config.allowRules, sender);
+    const limit = attestor ? attestor.limitPerHour : (named.limitPerHour ?? config.accountLimitPerHour);
+    const rule = { limit, windowSec: 3600 };
+    return named.named || attestor
+      ? ['account-src', `${sender.toLowerCase()}|${clientIp}`, rule]
+      : ['account', sender.toLowerCase(), rule];
+  }
+
   /** ERC-7677 stub: the real layout and length with a zero signature, for gas estimation. */
   async function stub(params: unknown, clientIp: string): Promise<PaymasterResult> {
     await precheck(params, clientIp);
@@ -318,13 +333,7 @@ export function createSponsor(deps: SponsorDeps) {
     const { op, maxCost } = await precheck(params, clientIp);
     const acct = await hitRate(
       redis,
-      'account',
-      op.sender.toLowerCase(),
-      {
-        limit:
-          config.attestor && isAddressEqual(op.sender, config.attestor.account) ? config.attestor.limitPerHour : config.accountLimitPerHour,
-        windowSec: 3600,
-      },
+      ...accountBucket(op.sender, clientIp),
       { baseSec: config.backoffBaseSec, maxSec: config.backoffMaxSec },
       now(),
     );
