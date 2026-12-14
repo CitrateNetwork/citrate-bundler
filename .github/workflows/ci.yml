@@ -22,7 +22,8 @@ jobs:
     uses: CitrateNetwork/.github/.github/workflows/reusable-js-ci.yml@5d24169b7acf6533b1eaba2399a25effc6c346d6
     with:
       working-directory: gate
-      node-version: '20'
+      # Node 24 (OpenSSL 3.5): the gate requires the X25519MLKEM768 TLS group on its chain RPC hop.
+      node-version: '24'
       # repo has no `lint` script — skip lint, keep build + test
       lint-script: ''
 

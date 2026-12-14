@@ -82,6 +82,9 @@ services:
       GATE_MINT_CONTRACT: ${GATE_MINT_CONTRACT:-}
       GATE_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       BUNDLER_NETWORK_RPC: ${BUNDLER_NETWORK_RPC}
+      # Chain RPC transport: required = only the hybrid X25519MLKEM768 TLS group (the gate
+      # refuses any other value in production).
+      GATE_CHAIN_RPC_TLS: ${GATE_CHAIN_RPC_TLS:-required}
       BUNDLER_ENTRYPOINT: ${BUNDLER_ENTRYPOINT}
       CITRATE_AA_PAYMASTER: ${CITRATE_AA_PAYMASTER}
       # citrate (r1007 CitratePaymaster) | tok1b-verifying (TOK1B block-0 paymaster)

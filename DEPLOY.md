@@ -187,6 +187,25 @@ docker compose exec gate wget -qO- http://localhost:3001/metrics | head
 
 R3 gate satisfied: metrics + alerts exist BEFORE any RP integrates.
 
+## Gate chain RPC transport (2026-12-14)
+
+Every chain read the gate makes (paymaster pre-check, inner-call simulation, the
+anonymous-sponsored checks, the balance gauges) goes to `BUNDLER_NETWORK_RPC` over TLS 1.3
+offering only the hybrid `X25519MLKEM768` group, the same transport file the sponsor uses
+(`gate/src/pq-rpc.ts` = `sponsor/src/pq-rpc.ts`). The gate image is Node 24 for that reason.
+
+- `GATE_CHAIN_RPC_TLS=required` is the default and the only value production accepts. An RPC
+  endpoint that does not offer the hybrid group is refused: sponsored ops are then rejected with
+  `precheck unavailable` (or pass unchecked only if `GATE_PRECHECK_FAIL_OPEN=true` was set on
+  purpose), and the gauges stop updating. It never falls back to a classical key exchange.
+- `BUNDLER_NETWORK_RPC` must be `https`. Plain http is accepted only for a loopback or private
+  devnet address with `GATE_CHAIN_RPC_ALLOW_PLAINTEXT_LOCAL=true`, which production refuses.
+- Before deploying, check the endpoint from the bundler host (read-only handshake, prints the
+  negotiated group; needs OpenSSL 3.5 or the gate image):
+  `docker run --rm node:24-alpine node -e "require('tls').connect({host:'rpc.citrate.ai',port:443,servername:'rpc.citrate.ai',minVersion:'TLSv1.3',ecdhCurve:'X25519MLKEM768'},function(){console.log(this.getEphemeralKeyInfo());this.end()}).on('error',e=>{console.error('REFUSED',e.message);process.exit(1)})"`
+- Not covered here: the eth-infinitism bundler process makes its own connection to the same RPC
+  (`NETWORK`), with its own TLS stack.
+
 ## Paymaster sponsorship service (TOK1B soak, 2026-12-09)
 
 `sponsor/` signs sponsorships for the block-0 `Tok1bVerifyingPaymaster`
