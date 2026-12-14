@@ -11,7 +11,7 @@
  * with a throwaway certificate, and a real child `node --require <preload>` making requests the
  * way the upstream client does (https.request on the default agent, no TLS options).
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpsServer } from 'node:https';
 import { type AddressInfo } from 'node:net';
@@ -78,12 +78,15 @@ function childPost(port: number, opts: { preload: boolean; tlsOptions?: string; 
        req.end('{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}');`;
   const file = join(dir, `child-${Math.random().toString(16).slice(2)}.cjs`);
   writeFileSync(file, script);
-  const r = spawnSync(process.execPath, [...(opts.preload ? ['--require', PRELOAD] : []), file], {
-    env: { PATH: process.env.PATH ?? '', NODE_EXTRA_CA_CERTS: caFile },
-    encoding: 'utf8',
-    timeout: 20_000,
+  // Not spawnSync: the endpoints live in this process and must keep answering while the child runs.
+  return new Promise<{ status: number | null; out: string; err: string }>((resolve) => {
+    const child = execFile(
+      process.execPath,
+      [...(opts.preload ? ['--require', PRELOAD] : []), file],
+      { env: { PATH: process.env.PATH ?? '', NODE_EXTRA_CA_CERTS: caFile }, encoding: 'utf8', timeout: 20_000 },
+      (_e, stdout, stderr) => resolve({ status: child.exitCode, out: `${stdout}`.trim(), err: `${stderr}`.trim() }),
+    );
   });
-  return { status: r.status, out: `${r.stdout}`.trim(), err: `${r.stderr}`.trim() };
 }
 
 beforeAll(async () => {
@@ -111,28 +114,28 @@ afterAll(async () => {
 });
 
 describe('bundler process: outbound TLS is 1.3 with the hybrid group only', () => {
-  it('fixture: without the preload, a default client reaches the classical-only endpoint', () => {
-    const r = childPost(classical.port, { preload: false });
+  it('fixture: without the preload, a default client reaches the classical-only endpoint', async () => {
+    const r = await childPost(classical.port, { preload: false });
     expect(r.out).toBe('OK 200');
   });
 
-  it('with the preload, a default https.request completes against the hybrid endpoint', () => {
+  it('with the preload, a default https.request completes against the hybrid endpoint', async () => {
     const before = hybrid.requests();
-    const r = childPost(hybrid.port, { preload: true });
+    const r = await childPost(hybrid.port, { preload: true });
     expect(r.err).toBe('');
     expect(r.out).toBe('OK 200');
     expect(hybrid.requests()).toBe(before + 1);
   });
 
-  it('with the preload, a classical-only endpoint is refused and no request reaches it', () => {
+  it('with the preload, a classical-only endpoint is refused and no request reaches it', async () => {
     const before = classical.requests();
-    const r = childPost(classical.port, { preload: true });
+    const r = await childPost(classical.port, { preload: true });
     expect(r.out).toMatch(/^ERR /);
     expect(r.out).not.toContain('ENOENT');
     expect(classical.requests()).toBe(before);
   });
 
-  it('a caller cannot ask for a weaker handshake: its own group list and version are overridden', () => {
+  it('a caller cannot ask for a weaker handshake: its own group list and version are overridden', async () => {
     const before = classical.requests();
     for (const tlsOptions of [
       `ecdhCurve: 'X25519'`,
@@ -141,19 +144,19 @@ describe('bundler process: outbound TLS is 1.3 with the hybrid group only', () =
       `minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2'`,
       `agent: new https.Agent({ ecdhCurve: 'X25519' })`,
     ]) {
-      const r = childPost(classical.port, { preload: true, tlsOptions });
+      const r = await childPost(classical.port, { preload: true, tlsOptions });
       expect(r.out, tlsOptions).toMatch(/^ERR /);
     }
     expect(classical.requests()).toBe(before);
     // The same options against the hybrid endpoint still complete (they are overridden, not fatal).
-    expect(childPost(hybrid.port, { preload: true, tlsOptions: `ecdhCurve: 'X25519'` }).out).toBe('OK 200');
+    expect((await childPost(hybrid.port, { preload: true, tlsOptions: `ecdhCurve: 'X25519'` })).out).toBe('OK 200');
   });
 
-  it('the global fetch in the same process is held to the same rule', () => {
+  it('the global fetch in the same process is held to the same rule', async () => {
     const before = classical.requests();
-    expect(childPost(classical.port, { preload: true, viaFetch: true }).out).toMatch(/^ERR /);
+    expect((await childPost(classical.port, { preload: true, viaFetch: true })).out).toMatch(/^ERR /);
     expect(classical.requests()).toBe(before);
-    expect(childPost(hybrid.port, { preload: true, viaFetch: true }).out).toBe('OK 200');
+    expect((await childPost(hybrid.port, { preload: true, viaFetch: true })).out).toBe('OK 200');
   });
 
   it('a runtime without the group refuses to start instead of falling back', () => {
