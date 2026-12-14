@@ -6,19 +6,30 @@
 // scripts/citrate-bundler-entrypoint.sh; there is no setting that leaves it out).
 //
 // The bundler is the upstream process and its HTTP client is not ours, so the transport rule
-// for its chain RPC hop is set for the whole process: every TLS context this process builds
-// is TLS 1.3 only and offers one key-exchange group, the hybrid X25519MLKEM768. An endpoint
+// for its chain RPC hop is set for the whole process: every TLS context built the usual way
+// (see below) is TLS 1.3 only and offers one key-exchange group, the hybrid X25519MLKEM768. An endpoint
 // that does not offer the group is refused at the handshake; nothing is sent to it. There is
 // no classical fallback and no option a caller can pass to get one.
 //
 // Plain http (a local devnet RPC, the gate on the compose network) is not TLS and is not
 // touched here. The process serves no TLS itself.
+//
+// What this reaches: every context built through `tls.createSecureContext`, which is how https,
+// http2 and the global fetch build theirs, in this process and, through NODE_OPTIONS, in a node
+// child or Worker it starts. What it does not reach: code that builds a context through node's
+// internal modules or a raw `tls.SecureContext`, and a child started with an environment that
+// drops NODE_OPTIONS. The bundler has none of these today.
 'use strict';
 
 const tls = require('node:tls');
 
 const GROUP = 'X25519MLKEM768';
 const MIN_VERSION = 'TLSv1.3';
+
+// Named twice by the entrypoint (command line and NODE_OPTIONS). Node loads a file once per
+// thread however often it is named; this guard makes a second load harmless in any case.
+const LOADED = Symbol.for('citrate.pq-tls-preload');
+if (tls[LOADED]) return;
 
 const createSecureContext = tls.createSecureContext;
 
@@ -54,6 +65,7 @@ function pqSecureContext(options) {
   });
 }
 
+Object.defineProperty(tls, LOADED, { value: true });
 Object.defineProperty(tls, 'createSecureContext', {
   value: pqSecureContext,
   writable: false,

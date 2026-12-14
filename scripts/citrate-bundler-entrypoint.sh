@@ -235,7 +235,11 @@ fi
 # is not affected. The path is fixed: there is no setting that leaves the preload out.
 PQ_TLS_PRELOAD=/usr/local/lib/citrate/pq-tls-preload.cjs
 
-LAUNCH="node --require ${PQ_TLS_PRELOAD} dist/src/exec.js --config ${CFG_DIR}/bundler.config.json ${UNSAFE_FLAG} --auto"
+# The preload is named twice: on the command line for the bundler itself, and in the variable
+# node reads its options from, so a node child or a Worker the bundler starts loads it too. The
+# variable is set here, in the launch line: a value handed to the container is replaced, so it
+# cannot put another preload in front of this one or leave this one out.
+LAUNCH="NODE_OPTIONS='--require ${PQ_TLS_PRELOAD}' node --require ${PQ_TLS_PRELOAD} dist/src/exec.js --config ${CFG_DIR}/bundler.config.json ${UNSAFE_FLAG} --auto"
 
 if [ "${CITRATE_ENTRYPOINT_DRY_RUN:-}" = "1" ]; then
   echo "DRY_RUN launch: ${LAUNCH}"
