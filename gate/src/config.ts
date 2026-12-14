@@ -10,7 +10,7 @@
 import { getAddress, isAddress, type Address } from 'viem';
 
 import type { AnonSponsoredConfig } from './anon-sponsored.js';
-import { BLOCK_GAS_LIMIT, DEFAULT_MAX_SPONSORED_OP_GAS } from './inner-sim.js';
+import { BLOCK_GAS_LIMIT, DEFAULT_MAX_SPONSORED_OP_GAS, DEFAULT_SIMULATION_GAS_CAP } from './inner-sim.js';
 import type { PaymasterKind } from './precheck.js';
 
 export interface GateConfig {
@@ -76,10 +76,15 @@ export interface GateConfig {
   anonSponsored?: AnonSponsoredConfig;
   /**
    * GATE_MAX_SPONSORED_OP_GAS (STARK-SOAK F5): the most total gas one op naming our paymaster may
-   * carry (default 24M, lead 2026-12-10: a STARK mint uses ~19.97M and is declared at ~22M with
-   * Core's estimate margins; the block limit is 30M, maxBundleGas 25M).
+   * carry (default 28M, lead 2026-12-14: a STARK mint uses ~19.97M and is declared at about 25M;
+   * the block ceiling is 30M, the bundler's handleOps limit 29M).
    */
   maxSponsoredOpGas?: bigint;
+  /**
+   * GATE_SIMULATION_GAS_CAP: the most gas the inner-call simulation names on an eth_call (the
+   * node's own ceiling for a call; default 50M).
+   */
+  simulationGasCap?: bigint;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
@@ -155,6 +160,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
       `Refusing to start the bundler gate: GATE_MAX_SPONSORED_OP_GAS must be an integer in [1000000, ${BLOCK_GAS_LIMIT - 1n}] (got "${capRaw}")`,
     );
   }
+  const simRaw = (env.GATE_SIMULATION_GAS_CAP ?? '').trim();
+  const simulationGasCap = simRaw === '' ? DEFAULT_SIMULATION_GAS_CAP : /^[0-9]{1,9}$/.test(simRaw) ? BigInt(simRaw) : -1n;
+  if (simulationGasCap < maxSponsoredOpGas || simulationGasCap > DEFAULT_SIMULATION_GAS_CAP) {
+    throw new Error(
+      `Refusing to start the bundler gate: GATE_SIMULATION_GAS_CAP must be an integer in [GATE_MAX_SPONSORED_OP_GAS, ${DEFAULT_SIMULATION_GAS_CAP}] (got "${simRaw}")`,
+    );
+  }
   const anonSponsored = loadAnonSponsored(env, {
     paymaster,
     paymasterKind,
@@ -188,6 +200,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     selfServeKeys,
     ...(anonSponsored ? { anonSponsored } : {}),
     maxSponsoredOpGas,
+    simulationGasCap,
     ipLimitPerMinute: intEnv(env.GATE_IP_LIMIT_PER_MINUTE, 60),
     keyLimitPerMinute: intEnv(env.GATE_KEY_LIMIT_PER_MINUTE, 600),
     precheckFailOpen: (env.GATE_PRECHECK_FAIL_OPEN ?? 'false') === 'true',

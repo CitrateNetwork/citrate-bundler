@@ -89,6 +89,43 @@ if [ "${BUNDLER_UNSAFE}" = "true" ] && [ "${GATE_SELF_SERVE_KEYS}" != "false" ];
   exit 1
 fi
 
+# ---- Mint gas settings (MINT-GAS) -------------------------------------------
+# One place for the numbers the bundler must agree on with the node, the gate and the sponsor
+# (DEPLOY.md "Mint gas settings"). A STARK membership mint op is declared at about 25M gas
+# (~10M of calldata for the ~630 KB op, the 0x0131 verify, memory copies):
+#   BUNDLER_BLOCK_GAS_CEILING    the node's per-block gas ceiling (it refuses a transaction above it)
+#   BUNDLER_MAX_BUNDLE_GAS       most gas of the ops in one handleOps (maxBundleGas)
+#   BUNDLER_BUNDLE_GAS_OVERHEAD  fixed gas a handleOps transaction gets over its ops' limits
+#   BUNDLER_SIMULATION_GAS_CAP   most gas the node lets one eth_call / eth_estimateGas name
+# The per-op cap of the gate and the sponsor (28M) must stay below BUNDLER_MAX_BUNDLE_GAS.
+: "${BUNDLER_BLOCK_GAS_CEILING:=30000000}"
+: "${BUNDLER_MAX_BUNDLE_GAS:=29000000}"
+: "${BUNDLER_BUNDLE_GAS_OVERHEAD:=100000}"
+: "${BUNDLER_SIMULATION_GAS_CAP:=50000000}"
+for citrate_gas_name in BUNDLER_BLOCK_GAS_CEILING BUNDLER_MAX_BUNDLE_GAS BUNDLER_BUNDLE_GAS_OVERHEAD BUNDLER_SIMULATION_GAS_CAP; do
+  eval "citrate_gas_value=\${${citrate_gas_name}}"
+  case "${citrate_gas_value}" in
+    ''|0*|*[!0-9]*)
+      echo "FATAL [MINT-GAS]: ${citrate_gas_name} must be a positive integer (got '${citrate_gas_value}')." >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#citrate_gas_value}" -gt 9 ]; then
+    echo "FATAL [MINT-GAS]: ${citrate_gas_name} is out of range (got '${citrate_gas_value}')." >&2
+    exit 1
+  fi
+done
+if [ "$((BUNDLER_MAX_BUNDLE_GAS + BUNDLER_BUNDLE_GAS_OVERHEAD))" -gt "${BUNDLER_BLOCK_GAS_CEILING}" ]; then
+  echo "FATAL [MINT-GAS]: BUNDLER_MAX_BUNDLE_GAS + BUNDLER_BUNDLE_GAS_OVERHEAD must not exceed" >&2
+  echo "  BUNDLER_BLOCK_GAS_CEILING (${BUNDLER_BLOCK_GAS_CEILING}): the node refuses a transaction above it." >&2
+  exit 1
+fi
+if [ "${BUNDLER_BLOCK_GAS_CEILING}" -gt "${BUNDLER_SIMULATION_GAS_CAP}" ]; then
+  echo "FATAL [MINT-GAS]: BUNDLER_SIMULATION_GAS_CAP must be at least BUNDLER_BLOCK_GAS_CEILING" >&2
+  echo "  (a bundle that fits a block must also fit a simulation)." >&2
+  exit 1
+fi
+
 mkdir -p "${CFG_DIR}"
 
 # The runtime user the bundler is exec'd as (see the `exec su` at the bottom).
@@ -114,9 +151,6 @@ chmod 0400 "${CFG_DIR}/mnemonic.txt"
 #   MIN_UNSTAKE_DELAY = 86400 s (1 day)
 # If no beneficiary supplied, the bundler defaults to the operator EOA.
 # Leave the field as an empty string to trigger that.
-# maxBundleGas 25M (owner round 8 item 5): one STARK membership mint op needs ~15-20M gas
-# (~10M of calldata for the ~630 KB op, the 0x0131 verify, memory copies); the chain's
-# producer block gas limit is 30M.
 cat > "${CFG_DIR}/bundler.config.json" <<JSON
 {
   "gasFactor": "1",
@@ -126,7 +160,10 @@ cat > "${CFG_DIR}/bundler.config.json" <<JSON
   "beneficiary": "${BENEFICIARY}",
   "minBalance": "1",
   "mnemonic": "./localconfig/mnemonic.txt",
-  "maxBundleGas": 25000000,
+  "maxBundleGas": ${BUNDLER_MAX_BUNDLE_GAS},
+  "citrateBlockGasCeiling": ${BUNDLER_BLOCK_GAS_CEILING},
+  "citrateBundleGasOverhead": ${BUNDLER_BUNDLE_GAS_OVERHEAD},
+  "citrateSimulationGasCap": ${BUNDLER_SIMULATION_GAS_CAP},
   "minStake": "1000000000000000000",
   "minUnstakeDelay": 86400,
   "autoBundleInterval": ${AUTO_BUNDLE_INTERVAL},

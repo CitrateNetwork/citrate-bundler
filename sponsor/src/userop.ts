@@ -36,6 +36,26 @@ export function wholeOpBytes(p: { initCode: number; callData: number; paymasterA
   return 4 + 64 + 32 + 32 + 9 * 32 + padded(p.initCode) + padded(p.callData) + padded(p.paymasterAndData) + padded(p.signature);
 }
 
+/** Gas of a transaction, or a top-level eth_call, before any data (EVM intrinsic). */
+export const TX_BASE_GAS = 21_000n;
+/** Gas per zero / non-zero byte of transaction data (EIP-2028). */
+export const ZERO_BYTE_GAS = 4n;
+export const NONZERO_BYTE_GAS = 16n;
+
+/**
+ * Intrinsic gas of a top-level call carrying `data`. The node charges it inside an eth_call, and
+ * the EntryPoint's inner call does not pay it, so a simulation of an inner call with the op's
+ * callGasLimit must add it (for a membership mint it is about 10M of the gas).
+ */
+export function intrinsicGas(data: Hex): bigint {
+  let zero = 0n;
+  const bytes = BigInt((data.length - 2) / 2);
+  for (let i = 2; i < data.length; i += 2) {
+    if (data.charCodeAt(i) === 48 && data.charCodeAt(i + 1) === 48) zero += 1n;
+  }
+  return TX_BASE_GAS + zero * ZERO_BYTE_GAS + (bytes - zero) * NONZERO_BYTE_GAS;
+}
+
 export interface RpcUserOp {
   sender: Address;
   nonce: bigint;

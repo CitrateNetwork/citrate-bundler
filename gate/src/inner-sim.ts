@@ -10,12 +10,14 @@
  *       contract until then);
  *     - a first-op deploy (no code yet): each call of the account's execute / executeBatch, eth_call
  *       FROM the sender (msg.sender is the same as when the account makes the call).
- *     Gas = the op's callGasLimit, so an op that would run out of gas is dropped too.
- * F5: a STARK mint uses ~19.97M gas (op actualGasUsed; 19.3M outer); the producer block limit is 30M and maxBundleGas 25M. Every
- *     sponsored op's total gas (verification + call + preVerification + paymaster verification +
- *     postOp) must be at most GATE_MAX_SPONSORED_OP_GAS (default 24M, lead 2026-12-10: a real mint
- *     uses ~19.97M and Core's estimate margins declare ~22M), so one mint always fits
- *     one bundle and one block.
+ *     Gas = the op's callGasLimit plus the intrinsic cost of the call's data (the node charges it
+ *     inside a top-level eth_call; the EntryPoint's inner call does not pay it), so an op that
+ *     would run out of gas is dropped too. Never above GATE_SIMULATION_GAS_CAP (the node's ceiling).
+ * F5: a STARK mint uses ~19.97M gas (op actualGasUsed; 19.3M outer) and is declared at about 25M;
+ *     the block ceiling is 30M and the bundler's handleOps limit 29M. Every sponsored op's total
+ *     gas (verification + call + preVerification + paymaster verification + postOp) must be at
+ *     most GATE_MAX_SPONSORED_OP_GAS (default 28M, lead 2026-12-14), so one mint always fits one
+ *     bundle and one block. The same numbers: sponsor/src/config.ts, DEPLOY.md "Mint gas settings".
  */
 import { decodeFunctionData, type Hex } from 'viem';
 
@@ -44,9 +46,31 @@ const EXEC_ABI = [
   },
 ] as const;
 
-export const DEFAULT_MAX_SPONSORED_OP_GAS = 24_000_000n;
+export const DEFAULT_MAX_SPONSORED_OP_GAS = 28_000_000n;
 /** The producer's block gas limit: no op may ever be capped at or above it. */
 export const BLOCK_GAS_LIMIT = 30_000_000n;
+/** The node's ceiling on the gas one eth_call may name (default of GATE_SIMULATION_GAS_CAP). */
+export const DEFAULT_SIMULATION_GAS_CAP = 50_000_000n;
+/** EVM intrinsic gas: a transaction (or top-level eth_call) before data, and per data byte. */
+export const TX_BASE_GAS = 21_000n;
+export const ZERO_BYTE_GAS = 4n;
+export const NONZERO_BYTE_GAS = 16n;
+
+/** Intrinsic gas of a top-level call carrying `data` (0x hex). */
+export function intrinsicGas(data: string): bigint {
+  let zero = 0n;
+  const bytes = BigInt(Math.max(0, (data.length - 2) / 2));
+  for (let i = 2; i < data.length; i += 2) {
+    if (data.charCodeAt(i) === 48 && data.charCodeAt(i + 1) === 48) zero += 1n;
+  }
+  return TX_BASE_GAS + zero * ZERO_BYTE_GAS + (bytes - zero) * NONZERO_BYTE_GAS;
+}
+
+/** Gas named on the simulation of one inner call: its limit plus the data's intrinsic cost, capped. */
+export function simulationGas(callGasLimit: bigint, data: string, cap: bigint = DEFAULT_SIMULATION_GAS_CAP): bigint {
+  const g = callGasLimit + intrinsicGas(data);
+  return g > cap ? cap : g;
+}
 const SIM_TIMEOUT_MS = 10_000;
 
 export type SimVerdict = { ok: true } | { ok: false; kind: 'revert'; reason: string } | { ok: false; kind: 'unavailable'; reason: string };
@@ -93,15 +117,20 @@ async function ethCall(rpcUrl: string, call: Record<string, string>): Promise<Si
 }
 
 /** Simulate the op's execution phase (see the header). */
-export async function simulateInnerCalls(rpcUrl: string, entryPoint: string, op: SimOp): Promise<SimVerdict> {
+export async function simulateInnerCalls(
+  rpcUrl: string,
+  entryPoint: string,
+  op: SimOp,
+  gasCap: bigint = DEFAULT_SIMULATION_GAS_CAP,
+): Promise<SimVerdict> {
   const sender = typeof op.sender === 'string' ? op.sender : '';
   const callData = typeof op.callData === 'string' ? op.callData : '0x';
   const gas = qty(op.callGasLimit);
   if (!/^0x[0-9a-fA-F]{40}$/.test(sender) || gas === null) return { ok: false, kind: 'unavailable', reason: 'op not simulable' };
   if (callData === '0x') return { ok: true };
-  const gasHex = `0x${gas.toString(16)}`;
+  const gasHex = (data: string): string => `0x${simulationGas(gas, data, gasCap).toString(16)}`;
   const deploys = typeof op.factory === 'string' && op.factory !== '0x' && op.factory !== '';
-  if (!deploys) return ethCall(rpcUrl, { from: entryPoint, to: sender, data: callData, gas: gasHex });
+  if (!deploys) return ethCall(rpcUrl, { from: entryPoint, to: sender, data: callData, gas: gasHex(callData) });
   let calls: { to: string; value: bigint; data: Hex }[];
   try {
     const d = decodeFunctionData({ abi: EXEC_ABI, data: callData as Hex });
@@ -113,7 +142,7 @@ export async function simulateInnerCalls(rpcUrl: string, entryPoint: string, op:
     return { ok: false, kind: 'unavailable', reason: 'a first-op deploy whose callData is not execute/executeBatch' };
   }
   for (const c of calls) {
-    const v = await ethCall(rpcUrl, { from: sender, to: c.to, data: c.data, gas: gasHex, value: `0x${c.value.toString(16)}` });
+    const v = await ethCall(rpcUrl, { from: sender, to: c.to, data: c.data, gas: gasHex(c.data), value: `0x${c.value.toString(16)}` });
     if (!v.ok) return v;
   }
   return { ok: true };

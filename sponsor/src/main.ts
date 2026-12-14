@@ -25,7 +25,11 @@ async function main(): Promise<void> {
   const config = loadConfig(process.env);
   const key = loadSponsorKey(config.seedFile);
   const rpc = createRpc({ url: config.rpcUrl, tls: config.rpcTls, allowPlaintextLocal: config.rpcAllowPlaintextLocal });
-  const chain = createChainReader(rpc, { paymaster: config.paymaster, entryPoint: config.entryPoint, factory: config.factory });
+  const chain = createChainReader(
+    rpc,
+    { paymaster: config.paymaster, entryPoint: config.entryPoint, factory: config.factory },
+    { readCallGas: config.readCallGas },
+  );
 
   const chainId = await chain.chainId();
   if (chainId !== config.chainId) throw new Error(`RPC chain id ${chainId} != PAYMASTER_CHAIN_ID ${config.chainId}`);

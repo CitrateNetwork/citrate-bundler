@@ -418,7 +418,7 @@ export function createGateHandler(deps: GateDeps) {
         if (gas === null || gas > cap) {
           return drop(-32602, `sponsored op gas ${gas ?? 'unknown'} is above the per-op cap ${cap}`, 'gas_cap');
         }
-        const sim = await simulateInnerCalls(config.chainRpcUrl, config.entryPoint ?? '', op);
+        const sim = await simulateInnerCalls(config.chainRpcUrl, config.entryPoint ?? '', op, config.simulationGasCap);
         if (!sim.ok && sim.kind === 'revert') {
           return drop(-32521, `the op's inner call reverts in simulation; not relayed (the paymaster would pay for it): ${sim.reason}`, 'inner_revert');
         }
