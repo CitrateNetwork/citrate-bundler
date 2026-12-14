@@ -206,6 +206,8 @@ function anonConfig(over: Partial<GateConfig> = {}): GateConfig {
     port: 0,
     upstreamUrl: upstream.url,
     chainRpcUrl: chain.url,
+    chainRpcTls: 'required',
+    chainRpcAllowPlaintextLocal: true,
     redisUrl: 'redis://mock',
     paymaster: PAYMASTER,
     paymasterKind: 'tok1b-verifying',

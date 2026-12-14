@@ -34,6 +34,8 @@ beforeAll(async () => {
     port: 0,
     upstreamUrl: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`,
     chainRpcUrl: 'http://127.0.0.1:9',
+    chainRpcTls: 'required',
+    chainRpcAllowPlaintextLocal: true,
     redisUrl: 'redis://mock',
     paymaster: null,
     entryPoint: '0x4a86659bdab24dc444c72fbbad4cd83491820e40',

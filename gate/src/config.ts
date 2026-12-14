@@ -11,6 +11,7 @@ import { getAddress, isAddress, type Address } from 'viem';
 
 import type { AnonSponsoredConfig } from './anon-sponsored.js';
 import { BLOCK_GAS_LIMIT, DEFAULT_MAX_SPONSORED_OP_GAS } from './inner-sim.js';
+import { isPrivateHost, type PqTlsMode } from './pq-rpc.js';
 import type { PaymasterKind } from './precheck.js';
 
 export interface GateConfig {
@@ -20,6 +21,14 @@ export interface GateConfig {
   upstreamUrl: string;
   /** Chain JSON-RPC for paymaster pre-checks + balance gauges. */
   chainRpcUrl: string;
+  /**
+   * GATE_CHAIN_RPC_TLS: `required` (default; the only production value) offers only the hybrid
+   * X25519MLKEM768 TLS group to the chain RPC, so an endpoint without it is refused. `preferred`
+   * also offers X25519 (a devnet endpoint that has no hybrid group yet; never in production).
+   */
+  chainRpcTls: PqTlsMode;
+  /** GATE_CHAIN_RPC_ALLOW_PLAINTEXT_LOCAL: plain http to a loopback/private devnet RPC. Refused in production. */
+  chainRpcAllowPlaintextLocal: boolean;
   /** Redis URL for API keys + rate-limit counters. */
   redisUrl: string;
   /** CitratePaymaster address (pre-check + deposit gauge). */
@@ -148,6 +157,41 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     );
   }
 
+  // Chain RPC transport (federation#848 item 1): https with the hybrid X25519MLKEM768 group
+  // required. These are refused in EVERY environment when malformed, and in production when
+  // they would weaken the transport, so a typo cannot fall back to a classical key exchange.
+  const chainRpcUrl = (env.BUNDLER_NETWORK_RPC ?? 'https://rpc.citrate.ai').trim();
+  const tlsRaw = (env.GATE_CHAIN_RPC_TLS ?? 'required').trim();
+  if (tlsRaw !== 'required' && tlsRaw !== 'preferred') {
+    throw new Error(`Refusing to start the bundler gate: GATE_CHAIN_RPC_TLS must be required or preferred (got "${tlsRaw}")`);
+  }
+  const plaintextRaw = (env.GATE_CHAIN_RPC_ALLOW_PLAINTEXT_LOCAL ?? 'false').trim();
+  if (plaintextRaw !== 'true' && plaintextRaw !== 'false') {
+    throw new Error(
+      `Refusing to start the bundler gate: GATE_CHAIN_RPC_ALLOW_PLAINTEXT_LOCAL must be true or false (got "${plaintextRaw}")`,
+    );
+  }
+  const chainRpcAllowPlaintextLocal = plaintextRaw === 'true';
+  let rpcUrl: URL | undefined;
+  try {
+    rpcUrl = new URL(chainRpcUrl);
+  } catch {
+    throw new Error('Refusing to start the bundler gate: BUNDLER_NETWORK_RPC is not a URL');
+  }
+  const plaintextOk = rpcUrl.protocol === 'http:' && chainRpcAllowPlaintextLocal && isPrivateHost(rpcUrl.hostname);
+  if (rpcUrl.protocol !== 'https:' && !plaintextOk) {
+    throw new Error(
+      'Refusing to start the bundler gate: BUNDLER_NETWORK_RPC must be https ' +
+        '(plain http only for a loopback or private devnet address with GATE_CHAIN_RPC_ALLOW_PLAINTEXT_LOCAL=true)',
+    );
+  }
+  if (isProd && tlsRaw !== 'required') {
+    problems.push('GATE_CHAIN_RPC_TLS must be required in production (the chain RPC hop needs the hybrid X25519MLKEM768 group)');
+  }
+  if (isProd && chainRpcAllowPlaintextLocal) {
+    problems.push('GATE_CHAIN_RPC_ALLOW_PLAINTEXT_LOCAL is refused in production');
+  }
+
   const capRaw = (env.GATE_MAX_SPONSORED_OP_GAS ?? '').trim();
   const maxSponsoredOpGas = capRaw === '' ? DEFAULT_MAX_SPONSORED_OP_GAS : /^[0-9]{1,9}$/.test(capRaw) ? BigInt(capRaw) : -1n;
   if (maxSponsoredOpGas < 1_000_000n || maxSponsoredOpGas >= BLOCK_GAS_LIMIT) {
@@ -175,7 +219,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
   return {
     port: intEnv(env.GATE_PORT, 3001),
     upstreamUrl: env.GATE_UPSTREAM_URL ?? 'http://bundler:3000/rpc',
-    chainRpcUrl: env.BUNDLER_NETWORK_RPC ?? 'https://rpc.citrate.ai',
+    chainRpcUrl,
+    chainRpcTls: tlsRaw,
+    chainRpcAllowPlaintextLocal,
     redisUrl: redisUrl || 'redis://localhost:6379',
     ...(paymaster ? { paymaster } : {}),
     ...(env.GATE_MINT_CONTRACT?.trim() ? { mintContract: env.GATE_MINT_CONTRACT.trim() } : {}),

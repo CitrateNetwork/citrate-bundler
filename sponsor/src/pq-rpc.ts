@@ -1,0 +1,137 @@
+/**
+ * JSON-RPC transport to the Citrate chain RPC with the hybrid post-quantum TLS policy.
+ *
+ * This file is shared: gate/src/pq-rpc.ts and sponsor/src/pq-rpc.ts are byte-identical (each
+ * service has its own Docker build context; a test in gate/tests pins the two copies together).
+ *
+ * Transport: node:https with TLS 1.3 only and the hybrid post-quantum key exchange
+ * X25519MLKEM768 (owner R3 item 7). `required` (the default and the only production setting)
+ * offers ONLY X25519MLKEM768, so a server without it fails the handshake; `preferred` offers
+ * X25519MLKEM768 then X25519 for an endpoint that does not support it yet (never in production).
+ * Plain http is accepted only for a loopback or private devnet address and only when the
+ * caller allows it (tests, the build-host devnet). Needs Node 24 (OpenSSL 3.5) for the group.
+ */
+import { request as httpRequest } from 'node:http';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
+import { isIP } from 'node:net';
+
+export type PqTlsMode = 'required' | 'preferred';
+
+export const PQ_GROUP = 'X25519MLKEM768';
+const RPC_TIMEOUT_MS = 5_000;
+const MAX_RESPONSE_BYTES = 1 << 20;
+
+export class RpcError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RpcError';
+  }
+}
+
+export function isPrivateHost(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
+  if (h === 'localhost' || h === '::1') return true;
+  if (isIP(h) === 4) {
+    const [a, b] = h.split('.').map(Number) as [number, number];
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  return false;
+}
+
+export interface RpcTransportOptions {
+  url: string;
+  tls: PqTlsMode;
+  allowPlaintextLocal: boolean;
+  /** Extra CA for a devnet/test TLS endpoint (PEM). */
+  ca?: string;
+}
+
+/** The JSON-RPC reply as the node sent it (a node-level error is data, not a throw). */
+export interface RpcReply {
+  result?: unknown;
+  error?: { code?: number; message?: string };
+}
+
+/** One JSON-RPC call; `timeoutMs` bounds the whole call (default 5 s). Rejects with RpcError. */
+export type RpcPost = (method: string, params: unknown[], timeoutMs?: number) => Promise<RpcReply>;
+
+export type RpcRequest = (method: string, params: unknown[]) => Promise<unknown>;
+
+/** A JSON-RPC transport over the PQ TLS policy above: the raw reply, transport failures throw. */
+export function createRpcPost(opts: RpcTransportOptions): RpcPost {
+  const u = new URL(opts.url);
+  if (u.protocol === 'http:') {
+    if (!opts.allowPlaintextLocal || !isPrivateHost(u.hostname)) {
+      throw new RpcError('the RPC must be https (plain http only for a local devnet with the explicit plaintext-local setting)');
+    }
+  } else if (u.protocol !== 'https:') {
+    throw new RpcError('the RPC URL must be https');
+  }
+  const agent =
+    u.protocol === 'https:'
+      ? new HttpsAgent({
+          keepAlive: true,
+          minVersion: 'TLSv1.3',
+          ecdhCurve: opts.tls === 'required' ? PQ_GROUP : `${PQ_GROUP}:X25519`,
+          ...(opts.ca ? { ca: opts.ca } : {}),
+        })
+      : undefined;
+  let id = 0;
+  return (method, params, timeoutMs = RPC_TIMEOUT_MS) =>
+    new Promise((resolve, reject) => {
+      const body = JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params });
+      const send = u.protocol === 'https:' ? httpsRequest : httpRequest;
+      let deadline: NodeJS.Timeout | undefined;
+      const settle = <T>(fn: (v: T) => void, v: T): void => {
+        if (deadline) clearTimeout(deadline);
+        fn(v);
+      };
+      const req = send(
+        u,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+          timeout: timeoutMs,
+          ...(agent ? { agent } : {}),
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let size = 0;
+          res.on('data', (c: Buffer) => {
+            size += c.length;
+            if (size > MAX_RESPONSE_BYTES) {
+              req.destroy(new RpcError('RPC response too large'));
+              return;
+            }
+            chunks.push(c);
+          });
+          res.on('end', () => {
+            let j: unknown;
+            try {
+              j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            } catch {
+              settle(reject, new RpcError('RPC returned non-JSON'));
+              return;
+            }
+            if (typeof j !== 'object' || j === null) settle(reject, new RpcError('RPC returned non-JSON'));
+            else settle(resolve, j as RpcReply);
+          });
+        },
+      );
+      // The socket `timeout` above is an idle timer; this bounds the whole call.
+      deadline = setTimeout(() => req.destroy(new RpcError('RPC timed out')), timeoutMs);
+      req.on('timeout', () => req.destroy(new RpcError('RPC timed out')));
+      req.on('error', (e) => settle(reject, e instanceof RpcError ? e : new RpcError(`RPC unreachable: ${e.message}`)));
+      req.end(body);
+    });
+}
+
+/** A JSON-RPC client over the PQ TLS policy above: the result, a node-level error throws. */
+export function createRpc(opts: RpcTransportOptions): RpcRequest {
+  const post = createRpcPost(opts);
+  return async (method, params) => {
+    const j = await post(method, params);
+    if (j.error) throw new RpcError(`RPC error: ${String(j.error.message ?? 'unknown')}`);
+    return j.result;
+  };
+}

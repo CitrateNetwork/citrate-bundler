@@ -120,6 +120,8 @@ function makeConfig(overrides: Partial<GateConfig> = {}): GateConfig {
     port: 0,
     upstreamUrl: upstream.url,
     chainRpcUrl: chain.url,
+    chainRpcTls: 'required',
+    chainRpcAllowPlaintextLocal: true,
     redisUrl: 'redis://mock',
     paymaster: PAYMASTER,
     entryPoint: ENTRY_POINT,
@@ -336,13 +338,25 @@ describe('outbound fetch deadlines', () => {
     expect(outcome).toBe(503);
   }, 12_000);
 
-  it('the alert watcher balance reads carry an abort signal', async () => {
-    const seen = captureFetchSignals();
-    await readAccountBalance(chain.url, REGISTERED);
-    await readPaymasterDeposit({ chainRpcUrl: chain.url, paymaster: PAYMASTER, entryPoint: ENTRY_POINT });
-    expect(seen.get(`${chain.url}|eth_getBalance`)).toBeInstanceOf(AbortSignal);
-    expect(seen.get(`${chain.url}|eth_call`)).toBeInstanceOf(AbortSignal);
-  });
+  it('the alert watcher balance reads are bounded when the chain RPC never responds', async () => {
+    // The chain reads go through chain-rpc.ts (node:https, not fetch); its deadline is 5 s.
+    const hole = await startBlackHole();
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          hole.server.closeAllConnections?.();
+          hole.server.close(() => r());
+        }),
+    );
+    const settle = (p: Promise<unknown>) =>
+      Promise.race([p.then(() => 'answered', () => 'refused'), new Promise<string>((r) => setTimeout(() => r('hung'), 8_000))]);
+    const [balance, deposit] = await Promise.all([
+      settle(readAccountBalance(hole.url, REGISTERED)),
+      settle(readPaymasterDeposit({ chainRpcUrl: hole.url, paymaster: PAYMASTER, entryPoint: ENTRY_POINT })),
+    ]);
+    expect(balance).toBe('refused');
+    expect(deposit).toBe('refused');
+  }, 12_000);
 
   it('an alert tick settles even when the alert webhook never responds', async () => {
     const hole = await startBlackHole();
@@ -486,7 +500,10 @@ describe('tripwire: outbound fetch deadlines', () => {
         expect(call, `${f}: ${call.slice(0, 80)}`).toMatch(/\bsignal\s*:/);
       }
     }
-    expect(total).toBeGreaterThanOrEqual(5); // five call sites today; keeps the scan from going vacuous
+    // Three call sites today (two to the upstream bundler, one alert webhook); keeps the scan
+    // from going vacuous. The chain reads are not fetch calls any more: they go through
+    // chain-rpc.ts, whose deadline is covered in "outbound fetch deadlines" above.
+    expect(total).toBe(3);
   });
 
   it('negative control: a fetch without a signal is caught', () => {

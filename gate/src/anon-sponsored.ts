@@ -48,6 +48,7 @@
  * entity is known code: the pinned factory, a clone of the pinned PQAccount implementation and
  * our paymaster; the paymaster's deposit spend is bounded by the sponsor's caps and budget.
  */
+import { chainRpcPost, type RpcReply } from './chain-rpc.js';
 import {
   concat,
   decodeAbiParameters,
@@ -348,15 +349,9 @@ export function createAnonGate(deps: AnonGateDeps) {
   }
 
   async function rpc(method: string, params: unknown[]): Promise<unknown> {
-    let body: { result?: unknown; error?: { message?: string } };
+    let body: RpcReply;
     try {
-      const res = await fetch(chainRpcUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-        signal: AbortSignal.timeout(CHAIN_CALL_TIMEOUT_MS),
-      });
-      body = (await res.json()) as typeof body;
+      body = await chainRpcPost(chainRpcUrl, method, params, CHAIN_CALL_TIMEOUT_MS);
     } catch {
       throw new ChainDown();
     }

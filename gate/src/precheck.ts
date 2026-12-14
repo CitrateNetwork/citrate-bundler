@@ -11,8 +11,11 @@
  *   - the category byte must be a known category
  *
  * Data sources: `CitratePaymaster.isRegistered(address)` +
- * `EntryPoint.balanceOf(address)` via eth_call on BUNDLER_NETWORK_RPC.
+ * `EntryPoint.balanceOf(address)` via eth_call on BUNDLER_NETWORK_RPC, through chain-rpc.ts
+ * (hybrid X25519MLKEM768 TLS required).
  */
+
+import { chainRpcPost } from './chain-rpc.js';
 
 // Selectors computed from the canonical signatures (cast sig):
 //   isRegistered(address)  → 0xc3c5a547
@@ -68,20 +71,9 @@ async function ethCall(
   to: string,
   data: string,
 ): Promise<string> {
-  const res = await fetch(rpcUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'eth_call',
-      params: [{ to, data }, 'latest'],
-    }),
-    signal: AbortSignal.timeout(CHAIN_CALL_TIMEOUT_MS),
-  });
-  const body = (await res.json()) as { result?: string; error?: { message: string } };
-  if (body.error) throw new Error(body.error.message);
-  return body.result ?? '0x';
+  const body = await chainRpcPost(rpcUrl, 'eth_call', [{ to, data }, 'latest'], CHAIN_CALL_TIMEOUT_MS);
+  if (body.error) throw new Error(String(body.error.message ?? 'RPC error'));
+  return typeof body.result === 'string' ? body.result : '0x';
 }
 
 function pad32(addr: string): string {
@@ -210,18 +202,7 @@ export async function readAccountBalance(
   chainRpcUrl: string,
   address: string,
 ): Promise<bigint> {
-  const res = await fetch(chainRpcUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'eth_getBalance',
-      params: [address, 'latest'],
-    }),
-    signal: AbortSignal.timeout(CHAIN_CALL_TIMEOUT_MS),
-  });
-  const body = (await res.json()) as { result?: string; error?: { message: string } };
-  if (body.error) throw new Error(body.error.message);
-  return BigInt(body.result ?? '0x0');
+  const body = await chainRpcPost(chainRpcUrl, 'eth_getBalance', [address, 'latest'], CHAIN_CALL_TIMEOUT_MS);
+  if (body.error) throw new Error(String(body.error.message ?? 'RPC error'));
+  return BigInt(typeof body.result === 'string' ? body.result : '0x0');
 }

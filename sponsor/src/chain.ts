@@ -2,16 +2,9 @@
  * Chain reads for the sponsorship service (Rule 7 data sources: all eth_call / eth_getCode /
  * eth_chainId against PAYMASTER_RPC_URL, the Citrate RPC; nothing else is called outbound).
  *
- * Transport: node:https with TLS 1.3 only and the hybrid post-quantum key exchange
- * X25519MLKEM768 (owner R3 item 7). `required` (the default and the only production setting)
- * offers ONLY X25519MLKEM768, so a server without it fails the handshake; `preferred` offers
- * X25519MLKEM768 then X25519 for an endpoint that does not support it yet (never in production).
- * Plain http is accepted only for a loopback or private devnet address and only when the
- * config allows it (tests, the build-host devnet).
+ * Transport: pq-rpc.ts (TLS 1.3 only, the hybrid X25519MLKEM768 group required in production;
+ * the same file the gate uses).
  */
-import { request as httpRequest } from 'node:http';
-import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
-import { isIP } from 'node:net';
 import {
   decodeFunctionResult,
   encodeFunctionData,
@@ -20,100 +13,10 @@ import {
   type Hex,
 } from 'viem';
 
+import { RpcError, type RpcRequest } from './pq-rpc.js';
 import { type PackedUserOp } from './userop.js';
 
-export type PqTlsMode = 'required' | 'preferred';
-
-export const PQ_GROUP = 'X25519MLKEM768';
-const RPC_TIMEOUT_MS = 5_000;
-const MAX_RESPONSE_BYTES = 1 << 20;
-
-export class RpcError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'RpcError';
-  }
-}
-
-export function isPrivateHost(host: string): boolean {
-  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
-  if (h === 'localhost' || h === '::1') return true;
-  if (isIP(h) === 4) {
-    const [a, b] = h.split('.').map(Number) as [number, number];
-    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-  }
-  return false;
-}
-
-export interface RpcTransportOptions {
-  url: string;
-  tls: PqTlsMode;
-  allowPlaintextLocal: boolean;
-  /** Extra CA for a devnet/test TLS endpoint (PEM). */
-  ca?: string;
-}
-
-export type RpcRequest = (method: string, params: unknown[]) => Promise<unknown>;
-
-/** A JSON-RPC client over the PQ TLS policy above. */
-export function createRpc(opts: RpcTransportOptions): RpcRequest {
-  const u = new URL(opts.url);
-  if (u.protocol === 'http:') {
-    if (!opts.allowPlaintextLocal || !isPrivateHost(u.hostname)) {
-      throw new RpcError('the RPC must be https (plain http only for a local devnet with PAYMASTER_RPC_ALLOW_PLAINTEXT_LOCAL)');
-    }
-  } else if (u.protocol !== 'https:') {
-    throw new RpcError('the RPC URL must be https');
-  }
-  const agent =
-    u.protocol === 'https:'
-      ? new HttpsAgent({
-          keepAlive: true,
-          minVersion: 'TLSv1.3',
-          ecdhCurve: opts.tls === 'required' ? PQ_GROUP : `${PQ_GROUP}:X25519`,
-          ...(opts.ca ? { ca: opts.ca } : {}),
-        })
-      : undefined;
-  let id = 0;
-  return (method, params) =>
-    new Promise((resolve, reject) => {
-      const body = JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params });
-      const send = u.protocol === 'https:' ? httpsRequest : httpRequest;
-      const req = send(
-        u,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
-          timeout: RPC_TIMEOUT_MS,
-          ...(agent ? { agent } : {}),
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          let size = 0;
-          res.on('data', (c: Buffer) => {
-            size += c.length;
-            if (size > MAX_RESPONSE_BYTES) {
-              req.destroy(new RpcError('RPC response too large'));
-              return;
-            }
-            chunks.push(c);
-          });
-          res.on('end', () => {
-            try {
-              const j = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { result?: unknown; error?: { message?: string } };
-              if (j.error) reject(new RpcError(`RPC error: ${String(j.error.message ?? 'unknown')}`));
-              else resolve(j.result);
-            } catch {
-              reject(new RpcError('RPC returned non-JSON'));
-            }
-          });
-        },
-      );
-      req.on('timeout', () => req.destroy(new RpcError('RPC timed out')));
-      req.on('error', (e) => reject(e instanceof RpcError ? e : new RpcError(`RPC unreachable: ${e.message}`)));
-      req.end(body);
-    });
-}
+export { createRpc, isPrivateHost, PQ_GROUP, RpcError, type PqTlsMode, type RpcRequest, type RpcTransportOptions } from './pq-rpc.js';
 
 const PAYMASTER_ABI = [
   { type: 'function', name: 'sponsorPkHash', stateMutability: 'view', inputs: [], outputs: [{ type: 'bytes32' }] },

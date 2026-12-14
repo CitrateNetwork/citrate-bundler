@@ -19,6 +19,8 @@
  */
 import { decodeFunctionData, type Hex } from 'viem';
 
+import { chainRpcPost, type RpcReply } from './chain-rpc.js';
+
 const EXEC_ABI = [
   {
     type: 'function',
@@ -72,15 +74,9 @@ export function sponsoredOpGas(op: SimOp): bigint | null {
 }
 
 async function ethCall(rpcUrl: string, call: Record<string, string>): Promise<SimVerdict> {
-  let body: { result?: unknown; error?: { code?: number; message?: string } };
+  let body: RpcReply;
   try {
-    const res = await fetch(rpcUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [call, 'latest'] }),
-      signal: AbortSignal.timeout(SIM_TIMEOUT_MS),
-    });
-    body = (await res.json()) as typeof body;
+    body = await chainRpcPost(rpcUrl, 'eth_call', [call, 'latest'], SIM_TIMEOUT_MS);
   } catch (e) {
     return { ok: false, kind: 'unavailable', reason: `chain unreachable: ${(e as Error).message}` };
   }

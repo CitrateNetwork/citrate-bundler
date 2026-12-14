@@ -21,6 +21,7 @@ import { loadConfig, type GateConfig } from './config.js';
 import { validateApiKey, type RedisLike } from './apikeys.js';
 import { checkRateLimit, type RateLimitRedis } from './ratelimit.js';
 import { precheckUserOp, type RpcUserOpLike } from './precheck.js';
+import { setChainRpcPolicy } from './chain-rpc.js';
 import { createGateMetrics, type Metrics } from './metrics.js';
 import { AlertWatcher } from './alerts.js';
 import { isTrustedProxy } from './netmatch.js';
@@ -505,6 +506,8 @@ export function createGateHandler(deps: GateDeps) {
 
 export function main(): void {
   const config = loadConfig();
+  // Every chain read in the gate shares this transport policy (chain-rpc.ts).
+  setChainRpcPolicy({ tls: config.chainRpcTls, allowPlaintextLocal: config.chainRpcAllowPlaintextLocal });
   const redis = new Redis(config.redisUrl);
   const metrics = createGateMetrics();
 
@@ -536,6 +539,7 @@ export function main(): void {
       port: config.port,
       upstream: config.upstreamUrl,
       requireApiKey: config.requireApiKey,
+      chainRpcTls: config.chainRpcTls,
     });
   });
 }
