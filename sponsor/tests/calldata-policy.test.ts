@@ -37,7 +37,9 @@ describe('allow-list rules', () => {
     expect(() => parseAllowRules('[{"name":"x","nativeTransfer":true,"members":false}]')).toThrow(/members/);
     expect(() => parseAllowRules('[{"name":"x","nativeTransfer":true,"member":true}]')).toThrow(/unknown field member/);
     expect(parseAllowRules('[{"name":"x","nativeTransfer":true,"members":true}]')[0]).toMatchObject({ nativeTransfer: true, members: true });
-    expect(parseAllowRules(`[{"name":"x","nativeTransfer":true,"senders":["${sender}"]}]`)[0]!.senders).toEqual([sender]);
+    // A senders transfer rule names the most value it moves per op (sponsor/tests/rule-order.test.ts).
+    expect(() => parseAllowRules(`[{"name":"x","nativeTransfer":true,"senders":["${sender}"]}]`)).toThrow(/needs maxValueWei/);
+    expect(parseAllowRules(`[{"name":"x","nativeTransfer":true,"senders":["${sender}"],"maxValueWei":"7"}]`)[0]).toMatchObject({ senders: [sender], maxValueWei: 7n });
     expect(() => parseAllowRules('[{"name":"x","target":"self","selectors":["0x12345678"],"any":true}]')).toThrow();
     expect(() => parseAllowRules('[{"name":"x","target":"self"}]')).toThrow();
   });

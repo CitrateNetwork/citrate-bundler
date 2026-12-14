@@ -420,6 +420,41 @@ The FL coordinator's chain writes leave as UserOps from two block-0 PQAccounts
   coordinator posts during the soak comes from Treasury by a governance vote; until then
   `fl-post-payout` has nothing to move and the sponsored path covers the zero-value calls.
 
+### How allow rules are chosen (order does not matter)
+
+`SPONSOR_ALLOW_RULES` is a set, not a sequence:
+
+- A rule whose `senders` name the sender decides its calls before a `members` or unscoped rule
+  that matches the same call. A service account's rule can be listed anywhere.
+- Two rules that would decide the same call for the same sender (the same selector on the same
+  target, or two native-transfer rules, both for every sender or sharing a named sender) refuse
+  the start with `rules "a" and "b" both match ...`. Give them different selectors, targets or
+  senders, or merge them.
+- A native-transfer rule scoped to `senders` must carry `maxValueWei`, the most value its calls
+  move in one op (a batch cannot multiply it). Over the cap: `transfer_value_above_cap`.
+- `limitPerHour` (1 to 10000, only with `senders`) is the hourly sponsorship limit of those
+  accounts instead of `SPONSOR_ACCOUNT_LIMIT_PER_HOUR`. An account named in any rule's `senders`
+  (and the attestor account) is counted per account and source address; every other account is
+  counted per account.
+
+A service account that pays a fixed amount to member accounts (starter grant):
+
+```json
+{ "name": "starter-faucet", "nativeTransfer": true, "senders": ["<the paying PQAccount>"],
+  "maxValueWei": "<the amount of one payment, in wei>", "limitPerHour": <payments per hour> }
+```
+
+Before changing the rules on a host, load the new list once where it cannot hurt: the sponsor
+refuses to start on a list it accepted before if two rules overlap or a `senders` transfer rule
+has no `maxValueWei`. In a checkout with the sponsor built (`sponsor/`, Node 24, `npm ci && npm
+run build`), with the candidate list in `SPONSOR_ALLOW_RULES`:
+
+```bash
+node -e "import('./dist/calldata-policy.js').then(m => console.log(m.parseAllowRules(process.env.SPONSOR_ALLOW_RULES).map(r => r.name)))"
+```
+
+It prints the rule names, or the refusal with the two rule names.
+
 ### Member sends and FL join/withdraw (PQ-SEND, Citrate Core 0.6.1)
 
 Under `tok1b_eoa` a member's wallet key (EOA) moves no value and pays no fee, so Core 0.6.1 sends
