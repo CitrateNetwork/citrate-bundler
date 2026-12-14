@@ -6,6 +6,9 @@
   "description": "Auth + rate-limit + paymaster-precheck + metrics gate in front of the eth-infinitism bundler (EW-S1 WP-4 slice B)",
   "type": "module",
   "main": "dist/server.js",
+  "engines": {
+    "node": ">=24.7.0"
+  },
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/server.ts",

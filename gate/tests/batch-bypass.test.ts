@@ -113,6 +113,8 @@ beforeAll(async () => {
     port: 0,
     upstreamUrl: upstream.url,
     chainRpcUrl: chain.url,
+    chainRpcTls: 'required',
+    chainRpcAllowPlaintextLocal: true,
     redisUrl: 'redis://mock',
     paymaster: PAYMASTER,
     entryPoint: ENTRY_POINT,
