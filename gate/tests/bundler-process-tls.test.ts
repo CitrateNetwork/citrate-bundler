@@ -65,8 +65,19 @@ function endpoint(pem: { cert: string; key: string }, groups: string): Promise<E
  * (https.request, default agent). `tlsOptions` is spliced into the request options, to show a
  * caller cannot ask for a weaker handshake. Prints `OK <status>` or `ERR <code>`.
  */
-function childPost(port: number, opts: { preload: boolean; tlsOptions?: string; viaFetch?: boolean }) {
-  const script = opts.viaFetch
+function childPost(
+  port: number,
+  opts: {
+    preload: boolean;
+    tlsOptions?: string;
+    viaFetch?: boolean;
+    /** Also name the preload in NODE_OPTIONS, as the entrypoint's launch line does. */
+    nodeOptions?: boolean;
+    /** Make the request from a spawned node child, or a Worker started with no exec arguments. */
+    from?: 'spawned-child' | 'worker';
+  },
+) {
+  const request = opts.viaFetch
     ? `fetch('https://127.0.0.1:${port}/', { method: 'POST', body: '{}' })
          .then((r) => console.log('OK ' + r.status), (e) => console.log('ERR ' + ((e.cause && e.cause.code) || e.code || e.message)));`
     : `const https = require('https');
@@ -76,14 +87,34 @@ function childPost(port: number, opts: { preload: boolean; tlsOptions?: string; 
        });
        req.on('error', (e) => { console.log('ERR ' + (e.code || e.message)); process.exit(0); });
        req.end('{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}');`;
-  const file = join(dir, `child-${Math.random().toString(16).slice(2)}.cjs`);
-  writeFileSync(file, script);
+  const name = () => join(dir, `child-${Math.random().toString(16).slice(2)}.cjs`);
+  let file = name();
+  writeFileSync(file, request);
+  if (opts.from) {
+    const inner = file;
+    file = name();
+    writeFileSync(
+      file,
+      opts.from === 'worker'
+        ? `new (require('worker_threads').Worker)(${JSON.stringify(inner)}, { execArgv: [] });`
+        : `require('child_process').execFile(process.execPath, [${JSON.stringify(inner)}], { env: process.env },
+             (_e, out, err) => { process.stdout.write(out); process.stderr.write(err); });`,
+    );
+  }
   // Not spawnSync: the endpoints live in this process and must keep answering while the child runs.
   return new Promise<{ status: number | null; out: string; err: string }>((resolve) => {
     const child = execFile(
       process.execPath,
       [...(opts.preload ? ['--require', PRELOAD] : []), file],
-      { env: { PATH: process.env.PATH ?? '', NODE_EXTRA_CA_CERTS: caFile }, encoding: 'utf8', timeout: 20_000 },
+      {
+        env: {
+          PATH: process.env.PATH ?? '',
+          NODE_EXTRA_CA_CERTS: caFile,
+          ...(opts.nodeOptions ? { NODE_OPTIONS: `--require ${PRELOAD}` } : {}),
+        },
+        encoding: 'utf8',
+        timeout: 20_000,
+      },
       (_e, stdout, stderr) => resolve({ status: child.exitCode, out: `${stdout}`.trim(), err: `${stderr}`.trim() }),
     );
   });
@@ -159,6 +190,30 @@ describe('bundler process: outbound TLS is 1.3 with the hybrid group only', () =
     expect((await childPost(hybrid.port, { preload: true, viaFetch: true })).out).toBe('OK 200');
   });
 
+  it('fixture: with the preload on the command line only, a spawned node child is not held to the rule', async () => {
+    const r = await childPost(classical.port, { preload: true, from: 'spawned-child' });
+    expect(r.out).toBe('OK 200');
+  });
+
+  it('with the preload also in NODE_OPTIONS, a spawned node child and a Worker with no exec arguments are held to it', async () => {
+    const before = classical.requests();
+    for (const from of ['spawned-child', 'worker'] as const) {
+      const refused = await childPost(classical.port, { preload: true, nodeOptions: true, from });
+      expect(refused.out, from).toMatch(/^ERR /);
+      const ok = await childPost(hybrid.port, { preload: true, nodeOptions: true, from });
+      expect(ok.err, from).toBe('');
+      expect(ok.out, from).toBe('OK 200');
+    }
+    expect(classical.requests()).toBe(before);
+  });
+
+  it('naming the preload twice (command line and NODE_OPTIONS) starts cleanly and holds the rule', async () => {
+    const ok = await childPost(hybrid.port, { preload: true, nodeOptions: true });
+    expect(ok.err).toBe('');
+    expect(ok.out).toBe('OK 200');
+    expect((await childPost(classical.port, { preload: true, nodeOptions: true })).out).toMatch(/^ERR /);
+  });
+
   it('a runtime without the group refuses to start instead of falling back', () => {
     const r = spawnSync(process.execPath, ['--require', PRELOAD, '-e', 'console.log("started")'], {
       env: { PATH: process.env.PATH ?? '', CITRATE_PQ_TLS_GROUP_SELFTEST: 'NOT_A_GROUP' },
@@ -175,14 +230,17 @@ describe('tripwires: the bundler always starts under the preload, on a pinned ru
   const dockerfile = readFileSync(join(ROOT, 'Dockerfile'), 'utf8');
 
   it('the launch line loads the preload, with no setting that turns it off', () => {
+    // On the command line for the bundler itself, and in NODE_OPTIONS so a node child or a
+    // Worker it starts loads the same preload. Set in the launch line, so a NODE_OPTIONS
+    // handed to the container cannot put another preload in front or leave this one out.
     expect(entrypoint).toContain(
-      'LAUNCH="node --require ${PQ_TLS_PRELOAD} dist/src/exec.js --config ${CFG_DIR}/bundler.config.json ${UNSAFE_FLAG} --auto"',
+      `LAUNCH="NODE_OPTIONS='--require \${PQ_TLS_PRELOAD}' node --require \${PQ_TLS_PRELOAD} dist/src/exec.js --config \${CFG_DIR}/bundler.config.json \${UNSAFE_FLAG} --auto"`,
     );
     expect(entrypoint).toContain('PQ_TLS_PRELOAD=/usr/local/lib/citrate/pq-tls-preload.cjs');
     // One launch line; the path is a constant, not read from the environment.
     expect(entrypoint.match(/^LAUNCH=/gm)).toHaveLength(1);
     expect(entrypoint).not.toMatch(/PQ_TLS_PRELOAD="?\$\{/);
-    expect(entrypoint).not.toMatch(/NODE_OPTIONS/);
+    expect(entrypoint.match(/NODE_OPTIONS/g)).toHaveLength(1);
   });
 
   it('the entrypoint refuses to start when the preload is missing', () => {
