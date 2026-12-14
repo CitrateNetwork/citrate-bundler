@@ -892,6 +892,7 @@ describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
     const base = { GATE_REDIS_URL: 'redis://r' };
     expect(loadConfig(base).maxSponsoredOpGas).toBe(28_000_000n);
     expect(() => loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: '30000000' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS/);
+    expect(() => loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: '29999999' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS/);
     expect(() => loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: 'lots' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS/);
     expect(loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: '25000000' }).maxSponsoredOpGas).toBe(25_000_000n);
   });

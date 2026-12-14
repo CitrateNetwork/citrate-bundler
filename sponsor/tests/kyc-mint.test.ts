@@ -257,13 +257,13 @@ describe('STARK-SOAK F4/F5: mint simulation before signing, per-op gas cap', () 
     return s;
   }
 
-  it('simulates a first-op mint from the sender with the op callGasLimit, then signs', async () => {
+  it('simulates a first-op mint from the sender with 63/64 of the op callGasLimit (what the account can forward), then signs', async () => {
     const { sponsor, chain } = verifiedSetup();
     await sponsor.sign([mintOp(), ENTRY_POINT, CID, {}], '203.0.113.7');
     expect(chain.simulated).toHaveLength(1);
     expect(chain.simulated[0]!.from).toBe(accountOf(creation()));
     expect(chain.simulated[0]!.to).toBe(getAddress(MEMBER_SBT));
-    expect(chain.simulated[0]!.gas).toBe(0x30d40n);
+    expect(chain.simulated[0]!.gas).toBe(196_875n); // 200,000 * 63 / 64
   });
 
   it('never signs a mint whose execution would revert (the paymaster would pay for it)', async () => {
@@ -312,6 +312,8 @@ describe('STARK-SOAK F4/F5: mint simulation before signing, per-op gas cap', () 
     expect(await refusal(sponsor.sign([rpcOp({ ...mint, callGasLimit: toHex(15_900_000) }), ENTRY_POINT, CID, {}], '203.0.113.9'))).toBe('op_gas_above_cap');
     expect(testConfig().maxOpGas).toBe(28_000_000n);
     expect(() => testConfig({ SPONSOR_MAX_OP_GAS: '30000000' })).toThrow(/SPONSOR_MAX_OP_GAS/);
-    expect(testConfig({ SPONSOR_MAX_OP_GAS: '29999999' }).maxOpGas).toBe(29_999_999n);
+    // a cap whose own one-op bundle cannot fit a block is refused at start (was accepted up to 29,999,999)
+    expect(() => testConfig({ SPONSOR_MAX_OP_GAS: '29999999' })).toThrow(/SPONSOR_MAX_OP_GAS/);
+    expect(testConfig({ SPONSOR_MAX_OP_GAS: '28900000' }).maxOpGas).toBe(28_900_000n);
   });
 });
