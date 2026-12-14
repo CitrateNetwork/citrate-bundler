@@ -22,6 +22,15 @@ for p in "$ROOT"/patches/*.patch; do
   git apply --check "$p" && git apply "$p"
   echo "applied $(basename "$p")"
 done
+# ext/ holds Citrate source added to the upstream tree (new files only), as the Dockerfile copies it.
+if [ -d "$ROOT/ext" ]; then
+  grep -q "^COPY ext/ " "$ROOT/Dockerfile" || { echo "ext/ is not copied by the Dockerfile" >&2; exit 3; }
+  ( cd "$ROOT/ext" && find . -type f ) | while read -r f; do
+    if [ -e "$f" ]; then echo "ext/$f already exists upstream" >&2; exit 4; fi
+  done
+  cp -R "$ROOT/ext/." .
+  echo "copied ext/ ($(cd "$ROOT/ext" && find . -type f | wc -l | tr -d ' ') files)"
+fi
 corepack enable >/dev/null 2>&1 || true
 corepack prepare yarn@stable --activate >/dev/null
 yarn install --immutable >/dev/null

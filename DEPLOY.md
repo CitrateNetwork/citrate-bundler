@@ -216,7 +216,7 @@ R3 gate satisfied: metrics + alerts exist BEFORE any RP integrates.
 16 KiB (up to 960 KiB, the chain's large-input cap, citrate-chain#627), and the
 `membership-mint` allow rule must still admit it. The sponsor and the gate read bodies up to
 3 MiB only for the UserOp methods; the vendored bundler's body limit is patched to 3 MB
-(`patches/bundler-body-limit.patch`) and `maxBundleGas` is 25M. The bundler sends a large (mint) op ALONE and
+(`patches/bundler-body-limit.patch`) and `maxBundleGas` is 29M ("Mint gas settings" below). The bundler sends a large (mint) op ALONE and
 caps multi-op bundles at 120 KiB (`patches/bundler-single-large-op.patch`); a single-op
 bundle the chain refuses is dropped from the mempool instead of retried forever. The gate
 sizes every op (self-paid too) as its single-op `handleOps` against the chain rule
@@ -374,11 +374,70 @@ docker compose exec gate wget -qO- http://localhost:3001/metrics | grep bundler_
   `mint_simulation_unavailable`. The gate does the same for every op naming our paymaster and
   drops inner reverts (-32521); keyless ops it cannot simulate are refused, keyed ones relayed
   (metric `bundler_gate_sponsored_op_rejects_total{reason}`).
-- **Gas.** A STARK mint uses ~19.97M gas (rehearsal) and Core's estimate margins declare ~22M.
-  `SPONSOR_MAX_OP_GAS` and `GATE_MAX_SPONSORED_OP_GAS` (default 24M, lead 2026-12-10; refused at
-  >= 30M) cap every sponsored op's total gas; `maxBundleGas` 25M fits one capped op plus the
-  handleOps overhead; the producer block limit is 30M. `SPONSOR_MAX_COST_PER_OP_WEI` and the
-  on-chain `maxCostPerOp` must cover 24M gas at the soak fee (5e16 wei covers it up to ~2.08 gwei).
+- **Gas.** See "Mint gas settings" below: every number is a named setting with one default.
+
+### Mint gas settings (lead default 2026-12-14)
+
+A STARK mint used about 19.6M gas on a devnet and is declared at about 25M (its ~630 KB of
+calldata alone costs about 10M). Three limits must nest, each a named setting:
+
+| Setting | Default | Service | Meaning |
+|---|---|---|---|
+| `BUNDLER_BLOCK_GAS_CEILING` | 30000000 | bundler | the node's per-block gas ceiling; `handleOps` never carries more |
+| `BUNDLER_MAX_BUNDLE_GAS` | 29000000 | bundler | most gas of the ops in one `handleOps` (`maxBundleGas`) |
+| `BUNDLER_BUNDLE_GAS_OVERHEAD` | 100000 | bundler | fixed gas a `handleOps` gets over its ops' limits |
+| `BUNDLER_SIMULATION_GAS_CAP` | 50000000 | bundler | gas the node lets one `eth_call` / `eth_estimateGas` name |
+| `GATE_MAX_SPONSORED_OP_GAS` | 28000000 | gate | most total gas of one op naming our paymaster |
+| `GATE_SIMULATION_GAS_CAP` | 50000000 | gate | most gas the inner-call simulation names |
+| `SPONSOR_MAX_OP_GAS` | 28000000 | sponsor | most total gas of one sponsored op |
+| `SPONSOR_PM_VERIFICATION_GAS` | 150000 | sponsor | paymaster verification gas of an ordinary op (50000 to 2000000) |
+| `SPONSOR_PM_VERIFICATION_GAS_MINT` | 1250000 | sponsor | the same for a membership mint (the paymaster hashes the whole callData); never below the ordinary value |
+| `SPONSOR_PM_POSTOP_GAS` | 0 | sponsor | paymaster postOp gas (0 to 1000000) |
+| `SPONSOR_READ_CALL_GAS` | 50000000 | sponsor | gas named on every chain read |
+
+Rules the services enforce at start: the bundler refuses `BUNDLER_MAX_BUNDLE_GAS` +
+`BUNDLER_BUNDLE_GAS_OVERHEAD` above the ceiling and a ceiling above the simulation cap. The gate
+and the sponsor are handed the bundler's `BUNDLER_MAX_BUNDLE_GAS` by compose (as
+`GATE_BUNDLE_GAS_LIMIT` and `SPONSOR_BUNDLE_GAS_LIMIT`; set the one bundler name only) and refuse
+to start when their per-op cap is above it, or when one op at the cap could not fit a block (the
+cap, the overhead, 10000, and the two 1/64ths the EntryPoint keeps back: 28M gives a `handleOps`
+of 29,006,267; the largest cap that fits a 30M block is about 28.95M).
+
+Each service says its effective gas numbers at start: the bundler one `[MINT-GAS] settings:`
+line, the gate `bundler gate gas settings`, the sponsor `sponsor.gas_settings`. A per-op cap
+below the 28,000,000 a membership mint declares is logged as a WARNING that says every mint will
+be refused (a host `.env` that still pins the old 24000000 starts, and refuses mints: read the
+start log after every deploy).
+
+**Two sponsor settings take effect for the first time at this deploy.** Compose did not pass
+`SPONSOR_PM_VERIFICATION_GAS` and `SPONSOR_PM_POSTOP_GAS` through before; it does now. A value
+that has sat unused in the host `.env` becomes live: check both names before the deploy. An
+ordinary value above `SPONSOR_PM_VERIFICATION_GAS_MINT` refuses the start; a postOp value above
+zero is signed into every op (the sponsor logs a WARNING for it), and the identity service
+refuses a sponsor answer whose postOp gas is above 100,000.
+
+What the bundler does with the numbers: every simulation names its gas (the data's intrinsic
+cost plus the op's own limits, at most the simulation cap). `handleOps` carries an explicit gas
+limit (the ops' limits, what the EntryPoint keeps back around each inner call, the overhead; at
+most the ceiling), and because an explicit limit means the node is asked for no estimate, the
+bundler first runs the same `handleOps` once as an `eth_call` with the same gas: a bundle the
+EntryPoint refuses is not sent, the refused op is removed with the EntryPoint's reason, and the
+rest go in the next bundle. An op that would take a bundle past the block ceiling waits for the
+next bundle. The gate and the sponsor add the data's intrinsic cost to the callGasLimit when
+they simulate an inner call, and for a first op (the account is deployed by the same op) they
+name 63/64 of the callGasLimit, which is the most the account can forward. The account's own
+cost before its call is not taken off, so that simulation is still an upper bound.
+`SPONSOR_MAX_COST_PER_OP_WEI` and the on-chain `maxCostPerOp` must cover 28M gas at the soak fee
+(5e16 wei covers it up to about 1.78 gwei).
+
+The cost caps apply to the stub request too (`pm_getPaymasterStubData`), on the limits the
+client declares there. The identity service asks its stub with verificationGasLimit 10,000,000
+(a placeholder for the estimate), so `SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI` (the attestor
+account), `SPONSOR_MAX_COST_PER_OP_WEI` (every other service account) and the on-chain
+`maxCostPerOp` must cover 10,000,000 + the op's call, pre-verification and paymaster gas at the
+fee ceiling in force, or the stub is refused with `cost_above_cap`. The start-up floor
+(`ATTESTOR_MIN_OP_GAS`, 2.6M) is lower than that on purpose: it is a minimum, not the figure
+to set.
 
 Go-day steps (OWNER; with the identity deploy that carries `/membership/kyc-status`):
 
@@ -388,8 +447,8 @@ op read "op://<vault>/<item id>/secret" | ssh citrate-bundler \
   'umask 077; cat > /etc/citrate-paymaster-sponsor/kyc-status.secret; \
    chown citrate-sponsor:citrate-sponsor /etc/citrate-paymaster-sponsor/kyc-status.secret; chmod 400 /etc/citrate-paymaster-sponsor/kyc-status.secret'
 #    identity: MEMBERSHIP_KYC_STATUS_SECRETS=paymaster-sponsor:<the same secret> (op:// reference in its env template)
-# 2. .env: SPONSOR_KYC_STATUS_URL=https://auth.citrate.ai/membership/kyc-status, SPONSOR_MAX_OP_GAS=24000000,
-#    GATE_MAX_SPONSORED_OP_GAS=24000000
+# 2. .env: SPONSOR_KYC_STATUS_URL=https://auth.citrate.ai/membership/kyc-status, SPONSOR_MAX_OP_GAS=28000000,
+#    GATE_MAX_SPONSORED_OP_GAS=28000000 (or leave both unset: 28M is the default)
 docker compose --profile sponsor up -d --build sponsor gate
 ```
 

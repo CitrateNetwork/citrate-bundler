@@ -17,7 +17,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { Redis } from 'ioredis';
 
-import { loadConfig, type GateConfig } from './config.js';
+import { gasSettingsReport, loadConfig, type GateConfig } from './config.js';
 import { validateApiKey, type RedisLike } from './apikeys.js';
 import { checkRateLimit, type RateLimitRedis } from './ratelimit.js';
 import { precheckUserOp, type RpcUserOpLike } from './precheck.js';
@@ -418,7 +418,7 @@ export function createGateHandler(deps: GateDeps) {
         if (gas === null || gas > cap) {
           return drop(-32602, `sponsored op gas ${gas ?? 'unknown'} is above the per-op cap ${cap}`, 'gas_cap');
         }
-        const sim = await simulateInnerCalls(config.chainRpcUrl, config.entryPoint ?? '', op);
+        const sim = await simulateInnerCalls(config.chainRpcUrl, config.entryPoint ?? '', op, config.simulationGasCap);
         if (!sim.ok && sim.kind === 'revert') {
           return drop(-32521, `the op's inner call reverts in simulation; not relayed (the paymaster would pay for it): ${sim.reason}`, 'inner_revert');
         }
@@ -537,6 +537,8 @@ export function main(): void {
       upstream: config.upstreamUrl,
       requireApiKey: config.requireApiKey,
     });
+    const gas = gasSettingsReport(config);
+    log(gas.level, gas.msg, gas.fields);
   });
 }
 

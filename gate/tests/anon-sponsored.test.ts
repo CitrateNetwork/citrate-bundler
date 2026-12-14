@@ -42,6 +42,7 @@ import {
   type AccountCreation,
 } from '../src/account-origin.js';
 import { PAYMASTER_VALIDATE_ABI } from '../src/anon-sponsored.js';
+import { simulationGas } from '../src/inner-sim.js';
 
 const FACTORY = getAddress('0xfac7000000000000000000000000000000000001');
 const IMPL = getAddress('0x1111111111111111111111111111111111111111');
@@ -819,13 +820,16 @@ describe('REVIEWER-C3 follow-up: atomic first-sight decisions', () => {
 });
 
 describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
-  it('drops a sponsored first-op mint whose inner call reverts, simulated from the sender with the op callGasLimit', async () => {
+  it('drops a sponsored first-op mint whose inner call reverts, simulated from the sender with 63/64 of the op callGasLimit', async () => {
     simRevert = true;
     const r = await send(deployOp(90, { callData: execMint(), callGasLimit: '0x1312d00' }));
     expect(r.error?.code).toBe(-32521);
     expect(r.error?.message).toMatch(/NullifierUsed/);
     expect(upstreamMethods).toEqual([]);
-    expect(simCalls.at(-1)).toEqual({ from: accountOf(creation(90)).toLowerCase(), to: MEMBER_SBT.toLowerCase(), gas: '0x1312d00' });
+    // the op's callGasLimit plus the intrinsic cost of the inner call's data (the node charges it
+    // inside a top-level eth_call)
+    expect(simCalls.at(-1)).toEqual({ from: accountOf(creation(90)).toLowerCase(), to: MEMBER_SBT.toLowerCase(), gas: toHex(simulationGas((0x1312d00n * 63n) / 64n, MINT_DATA)) });
+    expect(simulationGas(0x1312d00n, MINT_DATA)).toBeGreaterThan(0x1312d00n + 21_000n);
     expect(metric('bundler_gate_sponsored_op_rejects_total').join()).toMatch(/reason="inner_revert"/);
   });
 
@@ -842,7 +846,7 @@ describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
     code.set(a.toLowerCase(), cloneRuntime(IMPL));
     const r = await send(accountOp(92, { callData: execMint(), callGasLimit: '0x186a0' }), { 'x-citrate-pq-account-creation': encodeCreateAccount(creation(92)) });
     expect(r.error).toBeUndefined();
-    expect(simCalls.at(-1)).toEqual({ from: ENTRY_POINT.toLowerCase(), to: a.toLowerCase(), gas: '0x186a0' });
+    expect(simCalls.at(-1)).toEqual({ from: ENTRY_POINT.toLowerCase(), to: a.toLowerCase(), gas: toHex(simulationGas(0x186a0n, execMint())) });
   });
 
   it('keyless: no simulation (node refuses eth_call from a contract, G-19) = refused', async () => {
@@ -868,24 +872,27 @@ describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
     expect(metric('bundler_gate_sponsored_op_rejects_total').join()).toMatch(/simulation_unavailable_keyed_passed/);
   });
 
-  it('caps a sponsored op\'s total gas at 24M by default: a real STARK mint as Core declares it fits (lead 2026-12-10)', async () => {
+  it('caps a sponsored op\'s total gas at 28M by default: a real STARK mint as Core declares it fits (lead 2026-12-14)', async () => {
     const key = await mintApiKey(redis as never, 'op2');
-    // A real mint: ~19.97M actual (rehearsal), Core declares ~22M: verification 1M, call 9.5M,
-    // preVerification 11M (the ~630 KB calldata), paymaster verification 200k -> 21.7M.
+    // A real mint: ~19.97M actual (rehearsal), Core declared ~22M on 2026-12-10: verification 1M,
+    // call 9.5M, preVerification 11M (the ~630 KB calldata), paymaster verification 200k -> 21.7M.
     const mint = { verificationGasLimit: toHex(1_000_000), callGasLimit: toHex(9_500_000), preVerificationGas: toHex(11_000_000) };
     expect((await send(deployOp(95, mint), { authorization: `Bearer ${key}` })).error).toBeUndefined();
-    // Estimate margins up to ~23.9M still fit.
-    expect((await send(deployOp(97, { ...mint, callGasLimit: toHex(11_700_000) }), { authorization: `Bearer ${key}` })).error).toBeUndefined();
-    // 24.05M: over.
-    const r = await send(deployOp(96, { ...mint, callGasLimit: toHex(11_850_000) }), { authorization: `Bearer ${key}` });
+    // The devnet mint of 2026-12-14 was declared at 24.9M to 25.2M (over the old 24M cap): it fits.
+    expect((await send(deployOp(97, { ...mint, callGasLimit: toHex(13_000_000) }), { authorization: `Bearer ${key}` })).error).toBeUndefined();
+    // Up to 28M fits (1M + 15.8M + 11M + 200k).
+    expect((await send(deployOp(98, { ...mint, callGasLimit: toHex(15_800_000) }), { authorization: `Bearer ${key}` })).error).toBeUndefined();
+    // 28.05M: over.
+    const r = await send(deployOp(96, { ...mint, callGasLimit: toHex(15_850_000) }), { authorization: `Bearer ${key}` });
     expect(r.error?.code).toBe(-32602);
-    expect(r.error?.message).toMatch(/per-op cap 24000000/);
+    expect(r.error?.message).toMatch(/per-op cap 28000000/);
   });
 
   it('boot refuses a per-op cap at or above the 30M block limit', () => {
     const base = { GATE_REDIS_URL: 'redis://r' };
-    expect(loadConfig(base).maxSponsoredOpGas).toBe(24_000_000n);
+    expect(loadConfig(base).maxSponsoredOpGas).toBe(28_000_000n);
     expect(() => loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: '30000000' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS/);
+    expect(() => loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: '29999999' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS/);
     expect(() => loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: 'lots' })).toThrow(/GATE_MAX_SPONSORED_OP_GAS/);
     expect(loadConfig({ ...base, GATE_MAX_SPONSORED_OP_GAS: '25000000' }).maxSponsoredOpGas).toBe(25_000_000n);
   });
@@ -893,11 +900,13 @@ describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
   it('the generated bundler config fits one capped op per bundle, under the block limit', () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const sh = readFileSync(join(here, '..', '..', 'scripts', 'citrate-bundler-entrypoint.sh'), 'utf8');
-    const m = /"maxBundleGas": (\d+)/.exec(sh);
+    // the bundle limit is a setting (BUNDLER_MAX_BUNDLE_GAS) with one default
+    expect(sh).toContain('"maxBundleGas": ${BUNDLER_MAX_BUNDLE_GAS},');
+    const m = /^: "\$\{BUNDLER_MAX_BUNDLE_GAS:=(\d+)\}"$/m.exec(sh);
     expect(m).not.toBeNull();
     const bundle = BigInt(m![1]!);
-    // one op at the 24M default cap plus 1M of handleOps overhead fits the bundle limit
-    expect(bundle).toBeGreaterThanOrEqual(24_000_000n + 1_000_000n);
+    // one op at the 28M default cap plus 1M of handleOps overhead fits the bundle limit
+    expect(bundle).toBeGreaterThanOrEqual(loadConfig({ GATE_REDIS_URL: 'redis://r' }).maxSponsoredOpGas! + 1_000_000n);
     expect(bundle).toBeLessThan(30_000_000n);
   });
 });

@@ -49,6 +49,12 @@ services:
       # receives the EntryPoint's gas refund; required when BUNDLER_ZERO_FEE_EOA=true.
       BUNDLER_ZERO_FEE_EOA: ${BUNDLER_ZERO_FEE_EOA:-false}
       BENEFICIARY: ${BUNDLER_BENEFICIARY:-}
+      # Mint gas settings (DEPLOY.md "Mint gas settings"): the node's block ceiling, the most gas
+      # of the ops in one handleOps, the fixed handleOps overhead, the node's eth_call gas ceiling.
+      BUNDLER_BLOCK_GAS_CEILING: ${BUNDLER_BLOCK_GAS_CEILING:-30000000}
+      BUNDLER_MAX_BUNDLE_GAS: ${BUNDLER_MAX_BUNDLE_GAS:-29000000}
+      BUNDLER_BUNDLE_GAS_OVERHEAD: ${BUNDLER_BUNDLE_GAS_OVERHEAD:-100000}
+      BUNDLER_SIMULATION_GAS_CAP: ${BUNDLER_SIMULATION_GAS_CAP:-50000000}
     expose:
       - "3000"
     depends_on:
@@ -94,8 +100,13 @@ services:
       GATE_ANON_IP_LIMIT_PER_MINUTE: ${GATE_ANON_IP_LIMIT_PER_MINUTE:-20}
       GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE: ${GATE_ANON_ESTIMATE_IP_LIMIT_PER_MINUTE:-20}
       GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE: ${GATE_ANON_ESTIMATE_SENDER_LIMIT_PER_MINUTE:-10}
-      # STARK-SOAK F5 / lead 2026-12-10: per-op total gas cap for ops naming our paymaster (24M; < the 30M block limit).
-      GATE_MAX_SPONSORED_OP_GAS: ${GATE_MAX_SPONSORED_OP_GAS:-24000000}
+      # Mint gas settings (lead 2026-12-14): per-op total gas cap for ops naming our paymaster
+      # (28M; below the bundler's 29M handleOps limit and the 30M block ceiling), and the most gas
+      # the inner-call simulation names (the node's eth_call ceiling).
+      GATE_MAX_SPONSORED_OP_GAS: ${GATE_MAX_SPONSORED_OP_GAS:-28000000}
+      # the bundler's own bundle limit: the gate refuses to start with a per-op cap above it
+      GATE_BUNDLE_GAS_LIMIT: ${BUNDLER_MAX_BUNDLE_GAS:-29000000}
+      GATE_SIMULATION_GAS_CAP: ${GATE_SIMULATION_GAS_CAP:-50000000}
       GATE_ALERT_WEBHOOK_URL: ${GATE_ALERT_WEBHOOK_URL:-}
     expose:
       - "3001"
@@ -149,8 +160,16 @@ services:
       # (owned by citrate-sponsor, 0400), never a value here; required when a rule allows member mints.
       SPONSOR_KYC_STATUS_URL: ${SPONSOR_KYC_STATUS_URL:-}
       SPONSOR_KYC_STATUS_SECRET_FILE: /run/secrets/kyc-status.secret
-      # STARK-SOAK F5 / lead 2026-12-10: one sponsored op's total gas (a mint uses ~19.97M, declared ~22M; block 30M, bundle 25M).
-      SPONSOR_MAX_OP_GAS: ${SPONSOR_MAX_OP_GAS:-24000000}
+      # Mint gas settings (lead 2026-12-14): one sponsored op's total gas (a mint is declared at
+      # about 25M; bundle 29M, block 30M); the paymaster verification gas of an ordinary op and of
+      # a membership mint (the paymaster hashes the whole callData); postOp gas; gas named on reads.
+      SPONSOR_MAX_OP_GAS: ${SPONSOR_MAX_OP_GAS:-28000000}
+      # the bundler's own bundle limit: the sponsor refuses to start with a per-op cap above it
+      SPONSOR_BUNDLE_GAS_LIMIT: ${BUNDLER_MAX_BUNDLE_GAS:-29000000}
+      SPONSOR_PM_VERIFICATION_GAS: ${SPONSOR_PM_VERIFICATION_GAS:-150000}
+      SPONSOR_PM_VERIFICATION_GAS_MINT: ${SPONSOR_PM_VERIFICATION_GAS_MINT:-1250000}
+      SPONSOR_PM_POSTOP_GAS: ${SPONSOR_PM_POSTOP_GAS:-0}
+      SPONSOR_READ_CALL_GAS: ${SPONSOR_READ_CALL_GAS:-50000000}
       # Caddy is the only peer allowed to name the client IP (X-Real-IP): its fixed
       # address on the dedicated sponsor_edge network, nothing else.
       SPONSOR_TRUSTED_PROXIES: ${SPONSOR_TRUSTED_PROXIES:-172.31.250.2/32}
