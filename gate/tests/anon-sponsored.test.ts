@@ -42,7 +42,7 @@ import {
   type AccountCreation,
 } from '../src/account-origin.js';
 import { PAYMASTER_VALIDATE_ABI } from '../src/anon-sponsored.js';
-import { simulationGas } from '../src/inner-sim.js';
+import { intrinsicGas, simulationGas } from '../src/inner-sim.js';
 
 const FACTORY = getAddress('0xfac7000000000000000000000000000000000001');
 const IMPL = getAddress('0x1111111111111111111111111111111111111111');
@@ -86,6 +86,10 @@ const MEMBER_SBT = getAddress('0x5b70000000000000000000000000000000000001');
 let simRevert = false;
 let simDown = false;
 const simCalls: { from?: string; to: string; gas?: string }[] = [];
+/** Gas named on each validatePaymasterUserOp eth_call, with the intrinsic cost of its data. */
+const paymasterCallGas: { gas?: string; intrinsic: bigint }[] = [];
+/** The node's eth_call gas when none is named (citrate-chain core/api/src/eth_rpc.rs). */
+const NODE_DEFAULT_CALL_GAS = 1_000_000n;
 
 const SEL_IMPLEMENTATION = toFunctionSelector('implementation()');
 const SEL_SPONSOR_PK_HASH = toFunctionSelector('sponsorPkHash()');
@@ -118,6 +122,13 @@ function chainAnswer(method: string, params: unknown[]): { result?: unknown; err
   const d = decodeFunctionData({ abi: PAYMASTER_VALIDATE_ABI, data: call.data as Hex });
   const [op, , maxCost] = d.args as unknown as [{ paymasterAndData: Hex }, Hex, bigint];
   paymasterCalls.push({ from: call.from?.toLowerCase(), maxCost });
+  // The node charges the call's own data inside a top-level eth_call, before any code runs.
+  const named = (call as { gas?: string }).gas;
+  const intrinsic = intrinsicGas(call.data);
+  paymasterCallGas.push({ gas: named, intrinsic });
+  if ((named ? BigInt(named) : NODE_DEFAULT_CALL_GAS) < intrinsic) {
+    return { error: { code: -32000, message: 'execution reverted: Execution reverted: revm execution failed: Transaction(CallGasCostMoreThanGasLimit)' } };
+  }
   if (call.from?.toLowerCase() !== ENTRY_POINT.toLowerCase()) return { error: { code: 3, message: 'execution reverted: NotEntryPoint()' } };
   if (pmPaused) return { error: { code: 3, message: 'execution reverted: Paused()' } };
   const pmd = op.paymasterAndData.slice(2);
@@ -285,6 +296,7 @@ beforeEach(async () => {
   validUntilOffset = 600;
   pkHashOnChain = SPONSOR_PK_HASH;
   paymasterCalls.length = 0;
+  paymasterCallGas.length = 0;
   upstreamMethods.length = 0;
   upstreamSendError = false;
   simRevert = false;
@@ -888,6 +900,35 @@ describe('STARK-SOAK F4/F5: sponsored-op guards before the bundler', () => {
     const r = await send(deployOp(96, { ...mint, callGasLimit: toHex(15_850_000) }), { authorization: `Bearer ${key}` });
     expect(r.error?.code).toBe(-32602);
     expect(r.error?.message).toMatch(/per-op cap 28000000/);
+  });
+
+  it('a keyless first-op STARK mint (about 620 KB of callData) reaches the bundler: the paymaster check names gas for its own calldata', async () => {
+    await startGate(anonConfig({ mintContract: MEMBER_SBT }));
+    const callData = encodeFunctionData({ abi: EXEC_ABI_T, functionName: 'execute', args: [MEMBER_SBT, 0n, `0x0c8e0e23${'7c'.repeat(620_000)}` as Hex] });
+    // the gas fields Core declared for the devnet mint of 2026-12-15 (27.99M in all)
+    const r = await send(
+      deployOp(99, {
+        callData,
+        callGasLimit: toHex(12_147_747),
+        verificationGasLimit: toHex(3_412_847),
+        preVerificationGas: toHex(11_189_406),
+        paymasterVerificationGasLimit: toHex(1_250_000),
+      }),
+    );
+    expect(r.error).toBeUndefined();
+    expect(upstreamMethods).toContain('eth_sendUserOperation');
+    const pm = paymasterCallGas.at(-1);
+    expect(pm).toBeDefined();
+    // without a named gas the node runs the call at 1M, below the ~10M its data alone costs
+    expect(pm!.intrinsic).toBeGreaterThan(NODE_DEFAULT_CALL_GAS);
+    expect(pm!.gas).toBe(toHex(1_250_000n + pm!.intrinsic));
+  });
+
+  it('the paymaster check of a small op names its paymaster verification limit plus its data cost', async () => {
+    const r = await send(deployOp(100));
+    expect(r.error).toBeUndefined();
+    const pm = paymasterCallGas.at(-1);
+    expect(pm!.gas).toBe(toHex(0x30d40n + pm!.intrinsic));
   });
 
   it('boot refuses a per-op cap at or above the 30M block limit', () => {

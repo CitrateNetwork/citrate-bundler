@@ -65,6 +65,7 @@ import {
 } from 'viem';
 
 import { checkAccountOrigin, decodeCreateAccount, type AccountCreation, type OriginRefusal } from './account-origin.js';
+import { DEFAULT_SIMULATION_GAS_CAP, simulationGas } from './inner-sim.js';
 import { hitAnonRate, hitWindow, ipBucket, type AnonLimitsRedis } from './anon-limits.js';
 
 export interface AnonSponsoredConfig {
@@ -285,6 +286,8 @@ export interface AnonGateDeps {
   entryPoint: Address;
   redis: AnonRedis;
   now?: () => number;
+  /** Upper bound on the gas named on the paymaster check (the gate's simulation cap). */
+  simulationGasCap?: bigint;
 }
 
 const MEMO_PREFIX = 'bundler:anon:creation:';
@@ -336,6 +339,7 @@ export function createAnonGate(deps: AnonGateDeps) {
   const paymaster = getAddress(deps.paymaster);
   const entryPoint = getAddress(deps.entryPoint);
   const now = deps.now ?? Date.now;
+  const simulationGasCap = deps.simulationGasCap ?? DEFAULT_SIMULATION_GAS_CAP;
   /** The factory's implementation is immutable: one good read is enough for the process. */
   let implementationVerified = false;
   let chainIdCache: bigint | null = null;
@@ -363,8 +367,8 @@ export function createAnonGate(deps: AnonGateDeps) {
     return body.result;
   }
 
-  async function ethCall(to: Address, data: Hex, from?: Address): Promise<Hex> {
-    const out = await rpc('eth_call', [{ to, data, ...(from ? { from } : {}) }, 'latest']);
+  async function ethCall(to: Address, data: Hex, from?: Address, gas?: bigint): Promise<Hex> {
+    const out = await rpc('eth_call', [{ to, data, ...(from ? { from } : {}), ...(gas !== undefined ? { gas: toHex(gas) } : {}) }, 'latest']);
     if (typeof out !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(out)) throw new ChainDown();
     return out as Hex;
   }
@@ -497,7 +501,9 @@ export function createAnonGate(deps: AnonGateDeps) {
           functionName: 'validatePaymasterUserOp',
           args: [packOp(op), pad('0x00', { size: 32 }), maxCostWei(op)],
         });
-        const out = await ethCall(paymaster, data, entryPoint);
+        // The gas is named: the node charges this call's own data (a STARK mint's ~620 KB) before
+        // any code runs, and its default for an unnamed gas (1M) is below that.
+        const out = await ethCall(paymaster, data, entryPoint, simulationGas(op.pmVerificationGasLimit, data, simulationGasCap));
         const [, validationData] = decodeAbiParameters(
           [{ type: 'bytes' }, { type: 'uint256' }],
           out,

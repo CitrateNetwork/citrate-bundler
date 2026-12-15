@@ -165,6 +165,7 @@ export function createGateHandler(deps: GateDeps) {
           paymaster: config.paymaster as `0x${string}`,
           entryPoint: config.entryPoint as `0x${string}`,
           redis,
+          ...(config.simulationGasCap !== undefined ? { simulationGasCap: config.simulationGasCap } : {}),
         })
       : undefined;
 
