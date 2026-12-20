@@ -12,6 +12,7 @@ import { getAddress, isAddress, type Address } from 'viem';
 import type { AnonSponsoredConfig } from './anon-sponsored.js';
 import { BLOCK_GAS_LIMIT, DEFAULT_BUNDLE_GAS_LIMIT, DEFAULT_MAX_SPONSORED_OP_GAS, DEFAULT_SIMULATION_GAS_CAP, oneOpBundleGas } from './inner-sim.js';
 import { isPrivateHost, type PqTlsMode } from './pq-rpc.js';
+import { parseActivationHeight } from './reprove-activation.js';
 import type { PaymasterKind } from './precheck.js';
 
 export interface GateConfig {
@@ -62,10 +63,12 @@ export interface GateConfig {
    */
   mintContract?: string;
   /**
-   * GATE_LARGE_REPROVE=true (MEMBER-TOKEN-064): a wrapped MemberSBTv2.reprove may be as large as a
-   * mint. Default false; set it only once the chain's transaction-size rule admits it.
+   * GATE_REPROVE_ACTIVATION_HEIGHT: the chain's TOK1B height from which a wrapped
+   * MemberSBTv2.reprove may be as large as a mint (citrate-chain
+   * hardening::TOK1B_MEMBERSHIP_REPROVE_HEIGHT). Unset: never. The gate admits one once the next
+   * block is at or above it (reprove-activation.ts), as the node's mempool does.
    */
-  largeReprove?: boolean;
+  reproveActivationHeight?: bigint;
   /** Alert when the paymaster's EntryPoint deposit drops below this (wei). */
   paymasterDepositAlertWei: bigint;
   /** Alert when the operator EOA balance drops below this (wei). */
@@ -231,6 +234,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     problems.push('GATE_CHAIN_RPC_ALLOW_PLAINTEXT_LOCAL is refused in production');
   }
 
+  // The wrapped re-proof follows the chain's activation height, not an operator switch: the old
+  // GATE_LARGE_REPROVE flag (never deployed) is refused so a stale env cannot mean anything.
+  if ((env.GATE_LARGE_REPROVE ?? '').trim() !== '') {
+    throw new Error(
+      'Refusing to start the bundler gate: GATE_LARGE_REPROVE is replaced by GATE_REPROVE_ACTIVATION_HEIGHT (the chain height from which a wrapped reprove is admitted)',
+    );
+  }
+  let reproveActivationHeight: bigint | undefined;
+  try {
+    reproveActivationHeight = parseActivationHeight(env.GATE_REPROVE_ACTIVATION_HEIGHT, 'GATE_REPROVE_ACTIVATION_HEIGHT');
+  } catch (e) {
+    throw new Error(`Refusing to start the bundler gate: ${(e as Error).message}`);
+  }
+
   const capRaw = (env.GATE_MAX_SPONSORED_OP_GAS ?? '').trim();
   const maxSponsoredOpGas = capRaw === '' ? DEFAULT_MAX_SPONSORED_OP_GAS : /^[0-9]{1,9}$/.test(capRaw) ? BigInt(capRaw) : -1n;
   if (maxSponsoredOpGas < 1_000_000n || maxSponsoredOpGas >= BLOCK_GAS_LIMIT) {
@@ -288,7 +305,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     redisUrl: redisUrl || 'redis://localhost:6379',
     ...(paymaster ? { paymaster } : {}),
     ...(env.GATE_MINT_CONTRACT?.trim() ? { mintContract: env.GATE_MINT_CONTRACT.trim() } : {}),
-    largeReprove: (env.GATE_LARGE_REPROVE ?? 'false').trim() === 'true',
+    ...(reproveActivationHeight !== undefined ? { reproveActivationHeight } : {}),
     paymasterKind,
     ...(entryPoint ? { entryPoint } : {}),
     ...(env.BUNDLER_OPERATOR_ADDRESS

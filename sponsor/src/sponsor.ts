@@ -28,6 +28,7 @@ import { hasMemberMint, hasMemberReprove, MEMBER_REPROVE_SELECTOR, memberMintRec
 import { checkCalls, PQ_ACCOUNT_EXEC_ABI, senderLimitPerHour, usesMemberRule } from './calldata-policy.js';
 import { type ChainReader, type PaymasterState } from './chain.js';
 import { type SponsorConfig } from './config.js';
+import { createReproveClock } from './reprove-activation.js';
 import { hitRate, reserveBudget, type LimitsRedis } from './limits.js';
 import { type Logger } from './log.js';
 import {
@@ -91,10 +92,10 @@ export function isMintCall(callData: Hex, mint: Address | null, selectors: reado
 }
 
 /**
- * The calls whose proof makes the op large: the mint always; the re-proof only when
- * SPONSOR_LARGE_REPROVE=true, which the operator sets only once the chain's transaction-size
- * rule admits a wrapped re-proof (citrate-chain tx_size; until then the chain refuses it and a
- * sponsored one would stall the bundler).
+ * The calls whose proof makes the op large: the mint always; the re-proof only once the chain's
+ * transaction-size rule admits a wrapped re-proof for the next block (citrate-chain tx_size, from
+ * SPONSOR_REPROVE_ACTIVATION_HEIGHT; before it the chain refuses it and a sponsored one would
+ * stall the bundler).
  */
 export function largeMembershipSelectors(largeReprove: boolean): readonly string[] {
   return largeReprove ? [MINT_V2_SELECTOR, REPROVE_SELECTOR] : [MINT_V2_SELECTOR];
@@ -138,6 +139,13 @@ export interface PaymasterResult {
 export function createSponsor(deps: SponsorDeps) {
   const { config, key, chain, redis, log } = deps;
   const now = deps.now ?? Date.now;
+  // The chain's wrapped re-proof rule: active once the next block is at or above the height.
+  const reprove = createReproveClock({
+    height: config.reproveActivationHeight ?? undefined,
+    blockNumber: () => chain.blockNumber(),
+    now,
+    onError: (e) => log('warn', 'sponsor.reprove_tip_unreadable', { error: String(e) }),
+  });
   let cached: { at: number; state: PaymasterState } | null = null;
 
   async function paymasterState(): Promise<PaymasterState> {
@@ -157,9 +165,17 @@ export function createSponsor(deps: SponsorDeps) {
     throw new SponsorError(ERR_REFUSED, reason);
   }
 
-  /** The paymaster verification gas this op is signed with: the mint setting for a membership mint. */
-  function pmVerificationGasFor(op: RpcUserOp): bigint {
-    return isMintCall(op.callData, config.mintContract, largeMembershipSelectors(config.largeReprove)) ? config.pmVerificationGasMint : config.pmVerificationGas;
+  /** The paymaster verification gas this op is signed with: the mint setting for a large membership call. */
+  function pmVerificationGasFor(largeMembershipCall: boolean): bigint {
+    return largeMembershipCall ? config.pmVerificationGasMint : config.pmVerificationGas;
+  }
+
+  /** Whether `op` is a large membership call: a mint, or a re-proof once the chain admits it. */
+  async function isLargeMembershipCall(op: RpcUserOp): Promise<boolean> {
+    if (isMintCall(op.callData, config.mintContract, largeMembershipSelectors(false))) return true;
+    // Only a re-proof reads the chain tip.
+    if (!isMintCall(op.callData, config.mintContract, [REPROVE_SELECTOR])) return false;
+    return reprove.active();
   }
 
   async function precheck(params: unknown, clientIp: string): Promise<{ op: RpcUserOp; maxCost: bigint; pmVerificationGas: bigint }> {
@@ -194,7 +210,7 @@ export function createSponsor(deps: SponsorDeps) {
     // Owner round 8 item 5: callData over the normal field cap only for a STARK mint,
     // execute(SPONSOR_MINT_CONTRACT, 0, mint(...)); the allow rules still decide below.
     const callBytes = (op.callData.length - 2) / 2;
-    const mint = isMintCall(op.callData, config.mintContract, largeMembershipSelectors(config.largeReprove));
+    const mint = await isLargeMembershipCall(op);
     if (callBytes > MAX_BYTES_FIELD && !mint) refuse('call_data_too_large', op.sender);
     // REVIEWER-C2 on #19: the chain judges exact bytes, viem's decoder is lenient (trailing
     // bytes, skewed offsets); only callData that re-encodes to itself is sponsored.
@@ -276,7 +292,7 @@ export function createSponsor(deps: SponsorDeps) {
       }
     }
 
-    const pmVerificationGas = pmVerificationGasFor(op);
+    const pmVerificationGas = pmVerificationGasFor(mint);
     const maxCost = maxCostWei(op, pmVerificationGas, config.pmPostOpGas);
     // The attestor account has its own service cap (sized for a mint) under a fee ceiling;
     // the on-chain maxCostPerOp still bounds every op.

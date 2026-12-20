@@ -285,13 +285,18 @@ mint to the attestor itself (`mint_recipient_not_member`), and prices it with
 `SPONSOR_MAX_COST_PER_OP_WEI` (a mint costs what it costs), not the attestor's service cap. A
 mint from any other sender must still be to the sender itself.
 
-**Re-proof size** (`SPONSOR_LARGE_REPROVE`, `GATE_LARGE_REPROVE`, both default `false`): a
-`MemberSBTv2.reprove(uint256,(bytes,bytes,bytes))` (`0xc2f397d9`) carries a proof as large as a
-mint. The chain's transaction-size rule (citrate-chain `core/consensus/src/tx_size.rs`
-`is_wrapped_mint`) admits only the mint today, so leave both off until a chain release admits
-the wrapped re-proof at its activation height; then set both to `true` together with a
+**Re-proof size** (`SPONSOR_REPROVE_ACTIVATION_HEIGHT`, `GATE_REPROVE_ACTIVATION_HEIGHT`, both
+unset by default): a `MemberSBTv2.reprove(uint256,(bytes,bytes,bytes))` (`0xc2f397d9`) carries a
+proof as large as a mint. The chain's transaction-size rule (citrate-chain
+`core/consensus/src/tx_size.rs` `is_wrapped_membership_proof`) gives a PQAccount-wrapped re-proof
+the large cap from a fixed TOK1B height (`hardening::TOK1B_MEMBERSHIP_REPROVE_HEIGHT`,
+2,400,000); before it the chain refuses one. Set both variables to that height (the same value)
+together with a
 `{"name":"membership-reprove","target":"<MemberSBTv2>","selectors":["0xc2f397d9"],"senders":["<role:InitialAttestor>"]}`
-rule.
+rule. The gate and the sponsor then treat a wrapped re-proof as large once the next block
+(`eth_blockNumber` + 1) is at or above the height, as the node's mempool does, and refuse it
+when the tip cannot be read. Setting them early is safe: nothing changes until the chain gets
+there. The old `SPONSOR_LARGE_REPROVE` / `GATE_LARGE_REPROVE` switches are refused at start.
 
 **Attestor mint profile** (soak AttestorRegistry fallback, lead decision
 2026-12-09T12:39:58Z (3); citrate-identity#87 sends

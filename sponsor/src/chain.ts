@@ -66,6 +66,8 @@ export interface PaymasterState {
 
 export interface ChainReader {
   chainId(): Promise<bigint>;
+  /** The latest block number (eth_blockNumber): the wrapped re-proof's activation clock. */
+  blockNumber(): Promise<bigint>;
   /** The latest block's timestamp (what the paymaster's validUntil / validAfter are checked against). */
   latestTimestamp(): Promise<bigint>;
   getCode(address: Address): Promise<Hex>;
@@ -106,6 +108,11 @@ export function createChainReader(
     async chainId() {
       const v = await rpc('eth_chainId', []);
       if (typeof v !== 'string') throw new RpcError('eth_chainId returned no quantity');
+      return BigInt(v);
+    },
+    async blockNumber() {
+      const v = await rpc('eth_blockNumber', []);
+      if (typeof v !== 'string' || !/^0x[0-9a-fA-F]{1,16}$/.test(v)) throw new RpcError('eth_blockNumber returned no quantity');
       return BigInt(v);
     },
     async latestTimestamp() {

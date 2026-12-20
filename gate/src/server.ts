@@ -21,12 +21,13 @@ import { gasSettingsReport, loadConfig, type GateConfig } from './config.js';
 import { validateApiKey, type RedisLike } from './apikeys.js';
 import { checkRateLimit, type RateLimitRedis } from './ratelimit.js';
 import { precheckUserOp, type RpcUserOpLike } from './precheck.js';
-import { setChainRpcPolicy } from './chain-rpc.js';
+import { chainRpcPost, setChainRpcPolicy } from './chain-rpc.js';
 import { createGateMetrics, type Metrics } from './metrics.js';
 import { AlertWatcher } from './alerts.js';
 import { isTrustedProxy } from './netmatch.js';
 import { log } from './log.js';
 import { opSizeVerdict, type OpLike } from './op-size.js';
+import { createReproveClock, type ReproveClock } from './reprove-activation.js';
 import { DEFAULT_MAX_SPONSORED_OP_GAS, simulateInnerCalls, sponsoredOpGas } from './inner-sim.js';
 import { ANON_OP_METHODS, ANON_READ_METHODS, CREATION_HEADER, createAnonGate, type AnonGate } from './anon-sponsored.js';
 
@@ -80,6 +81,8 @@ export interface GateDeps {
       del(key: string): Promise<number>;
     };
   metrics: Metrics;
+  /** The wrapped re-proof activation (default: from config + eth_blockNumber); tests inject one. */
+  reproveClock?: ReproveClock;
 }
 
 export const MAX_BODY_BYTES = 256 * 1024;
@@ -154,6 +157,22 @@ function bearerToken(req: IncomingMessage): string | undefined {
 /** Build the request handler (exported so tests drive it without sockets). */
 export function createGateHandler(deps: GateDeps) {
   const { config, redis, metrics } = deps;
+
+  // The chain's wrapped re-proof rule (citrate-chain tx_size): a large wrapped reprove is admitted
+  // once the next block is at or above GATE_REPROVE_ACTIVATION_HEIGHT. Tests inject a clock.
+  const reprove: ReproveClock =
+    deps.reproveClock ??
+    createReproveClock({
+      height: config.reproveActivationHeight,
+      blockNumber: async () => {
+        const r = await chainRpcPost(config.chainRpcUrl, 'eth_blockNumber', [], CHAIN_PROBE_TIMEOUT_MS);
+        if (r.error || typeof r.result !== 'string' || !/^0x[0-9a-fA-F]{1,16}$/.test(r.result)) {
+          throw new Error(String(r.error?.message ?? 'eth_blockNumber returned no quantity'));
+        }
+        return BigInt(r.result);
+      },
+      onError: (e) => log('warn', 'reprove clock: chain tip unreadable (large reprove refused)', { error: String(e) }),
+    });
 
   // Owner decision 2026-12-09T20:09Z: built only when GATE_ANON_SPONSORED pinned everything
   // (config.ts refuses the boot otherwise), so a half-configured anonymous path cannot exist.
@@ -359,7 +378,12 @@ export function createGateHandler(deps: GateDeps) {
     // Every op, self-paid or sponsored, must fit the chain's rule as the single-op bundle
     // the bundler will send; otherwise the chain refuses the bundle.
     if (method === 'eth_sendUserOperation' || method === 'eth_estimateUserOperationGas') {
-      const v = opSizeVerdict((rpc.params?.[0] ?? {}) as OpLike, config.mintContract ?? null, config.largeReprove ?? false);
+      const sizeOp = (rpc.params?.[0] ?? {}) as OpLike;
+      let v = opSizeVerdict(sizeOp, config.mintContract ?? null, false);
+      // Only an op the re-proof rule would admit reads the chain tip.
+      if (!v.ok && opSizeVerdict(sizeOp, config.mintContract ?? null, true).ok && (await reprove.active())) {
+        v = opSizeVerdict(sizeOp, config.mintContract ?? null, true);
+      }
       if (!v.ok) {
         metrics.inc('bundler_gate_requests_total', { method, outcome: 'rejected' });
         log('warn', 'op size reject', { ip, bytes: v.bytes, reason: v.reason });

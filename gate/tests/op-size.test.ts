@@ -78,22 +78,43 @@ describe('opSizeVerdict', () => {
   });
 });
 
-describe('MEMBER-TOKEN-064: a large wrapped reprove only behind GATE_LARGE_REPROVE', () => {
+describe('a large wrapped reprove only with the chain re-proof rule active (largeReprove)', () => {
   const reproveData = (n: number) => `0xc2f397d9${'ab'.repeat(n)}`;
   const big = op(execute(MINT, 0, reproveData(622_038)));
 
-  it('refused by default (the chain rule admits only the mint today)', () => {
+  it('refused without the rule (the chain refuses it before its activation height)', () => {
     expect(handleOpsCalldata(big).length / 2 - 1).toBeGreaterThan(MAX_TX_DATA_BYTES);
     expect(opSizeVerdict(big, MINT)).toMatchObject({ ok: false });
     expect(opSizeVerdict(big, MINT, false)).toMatchObject({ ok: false });
   });
 
-  it('admitted with the flag, only to the mint contract', () => {
+  it('admitted with the rule, only to the mint contract', () => {
     expect(opSizeVerdict(big, MINT, true).ok).toBe(true);
     expect(opSizeVerdict(op(execute('0x' + '33'.repeat(20), 0, reproveData(622_038))), MINT, true)).toMatchObject({ ok: false });
+    expect(opSizeVerdict(op(execute(MINT, 1, reproveData(622_038))), MINT, true)).toMatchObject({ ok: false });
   });
 
-  it('the flag changes no chain-shared vector verdict', () => {
+  it('the rule changes no wrapped-mint vector verdict', () => {
     for (const c of V.cases) expect(isWrappedMint(c.data, MINT, false), c.name).toBe(c.wrapped);
+  });
+});
+
+const R = JSON.parse(readFileSync(resolve(__dirname, 'fixtures', 'wrapped_membership_proof_v1.json'), 'utf8')) as {
+  mint: string;
+  reproveSelector: string;
+  tok1bActivationHeight: number;
+  cases: { name: string; data: string; wrapped: boolean; wrappedWithReprove: boolean }[];
+};
+
+describe('chain-shared re-proof vectors (citrate-chain tests/vectors/wrapped_membership_proof_v1.json)', () => {
+  it('agrees with the chain before and from the activation height on every vector', () => {
+    expect(R.mint).toBe(MINT);
+    expect(R.reproveSelector).toBe('0xc2f397d9');
+    expect(R.tok1bActivationHeight).toBe(2_400_000);
+    expect(R.cases.length).toBeGreaterThanOrEqual(11);
+    for (const c of R.cases) {
+      expect(isWrappedMint(c.data, MINT, false), `${c.name} before`).toBe(c.wrapped);
+      expect(isWrappedMint(c.data, MINT, true), `${c.name} from the height`).toBe(c.wrappedWithReprove);
+    }
   });
 });
