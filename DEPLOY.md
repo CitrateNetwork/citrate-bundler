@@ -290,7 +290,7 @@ unset by default): a `MemberSBTv2.reprove(uint256,(bytes,bytes,bytes))` (`0xc2f3
 proof as large as a mint. The chain's transaction-size rule (citrate-chain
 `core/consensus/src/tx_size.rs` `is_wrapped_membership_proof`) gives a PQAccount-wrapped re-proof
 the large cap from a fixed TOK1B height (`hardening::TOK1B_MEMBERSHIP_REPROVE_HEIGHT`,
-2,400,000); before it the chain refuses one. Set both variables to that height (the same value)
+870,000; citrate-chain#664); before it the chain refuses one. Set both variables to that height (the same value)
 together with a
 `{"name":"membership-reprove","target":"<MemberSBTv2>","selectors":["0xc2f397d9"],"senders":["<role:InitialAttestor>"]}`
 rule. The gate and the sponsor then treat a wrapped re-proof as large once the next block
