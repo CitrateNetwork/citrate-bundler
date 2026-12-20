@@ -276,6 +276,23 @@ callData, initCode <= 4 KiB, and whole ops within the chain caps. The per-op cos
 (`SPONSOR_MAX_COST_PER_OP_WEI` and the on-chain `maxCostPerOp`) must cover a mint op
 (~15-20M gas, measured on the devnet rehearsal).
 
+**Relayed member mint** (MEMBER-TOKEN-064, 0.6.4): `MemberSBTv2.mint` is permissionless and
+the STARK proof binds `to`, so identity's attestor account (`SPONSOR_ATTESTOR_ACCOUNT`) may send
+`execute(MemberSBTv2, 0, mint(to, ...))` for a member whose ID was just verified, with no action
+on the member's device. The existing `membership-mint` rule admits it (no new rule). For such an
+op the sponsor asks identity's KYC verdict for each RECIPIENT `to` (never the attestor), refuses a
+mint to the attestor itself (`mint_recipient_not_member`), and prices it with
+`SPONSOR_MAX_COST_PER_OP_WEI` (a mint costs what it costs), not the attestor's service cap. A
+mint from any other sender must still be to the sender itself.
+
+**Re-proof size** (`SPONSOR_LARGE_REPROVE`, `GATE_LARGE_REPROVE`, both default `false`): a
+`MemberSBTv2.reprove(uint256,(bytes,bytes,bytes))` (`0xc2f397d9`) carries a proof as large as a
+mint. The chain's transaction-size rule (citrate-chain `core/consensus/src/tx_size.rs`
+`is_wrapped_mint`) admits only the mint today, so leave both off until a chain release admits
+the wrapped re-proof at its activation height; then set both to `true` together with a
+`{"name":"membership-reprove","target":"<MemberSBTv2>","selectors":["0xc2f397d9"],"senders":["<role:InitialAttestor>"]}`
+rule.
+
 **Attestor mint profile** (soak AttestorRegistry fallback, lead decision
 2026-12-09T12:39:58Z (3); citrate-identity#87 sends
 `execute(MemberSBTv2, 0, mintByAttestor(member, personTag))` from the

@@ -359,7 +359,7 @@ export function createGateHandler(deps: GateDeps) {
     // Every op, self-paid or sponsored, must fit the chain's rule as the single-op bundle
     // the bundler will send; otherwise the chain refuses the bundle.
     if (method === 'eth_sendUserOperation' || method === 'eth_estimateUserOperationGas') {
-      const v = opSizeVerdict((rpc.params?.[0] ?? {}) as OpLike, config.mintContract ?? null);
+      const v = opSizeVerdict((rpc.params?.[0] ?? {}) as OpLike, config.mintContract ?? null, config.largeReprove ?? false);
       if (!v.ok) {
         metrics.inc('bundler_gate_requests_total', { method, outcome: 'rejected' });
         log('warn', 'op size reject', { ip, bytes: v.bytes, reason: v.reason });
