@@ -110,7 +110,7 @@ describe('chain-shared re-proof vectors (citrate-chain tests/vectors/wrapped_mem
   it('agrees with the chain before and from the activation height on every vector', () => {
     expect(R.mint).toBe(MINT);
     expect(R.reproveSelector).toBe('0xc2f397d9');
-    expect(R.tok1bActivationHeight).toBe(2_400_000);
+    expect(R.tok1bActivationHeight).toBe(870_000);
     expect(R.cases.length).toBeGreaterThanOrEqual(11);
     for (const c of R.cases) {
       expect(isWrappedMint(c.data, MINT, false), `${c.name} before`).toBe(c.wrapped);
