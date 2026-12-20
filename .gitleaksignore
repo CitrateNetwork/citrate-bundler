@@ -7,3 +7,12 @@
 # in the next commit so the current tree does not match; this entry covers the one commit that
 # stays in history (commits are never rewritten here).
 6174236490264c670e6eead16fcf32abd17e0ff8:gate/tests/bundler-process-tls.test.ts:generic-api-key:104
+#
+# sponsor/tests/reprove-paid.test.ts at commit b522b52 (the first commit of the sponsor re-proof
+# paid gate, citrate-bundler#42): the generic-api-key rule matched two inline `secret:` values in
+# the HTTP checker test. They are the test-only fixture string also used in kyc-mint.test.ts
+# (a local 127.0.0.1 server, no real service), not a secret. The next commit moved them into the
+# named SHARED_FIXTURE constant so the current tree does not match; these entries cover the one
+# commit that stays in history (commits are never rewritten here).
+b522b52c92fe346c44dce26df6eefbe1b3f64f3d:sponsor/tests/reprove-paid.test.ts:generic-api-key:160
+b522b52c92fe346c44dce26df6eefbe1b3f64f3d:sponsor/tests/reprove-paid.test.ts:generic-api-key:175

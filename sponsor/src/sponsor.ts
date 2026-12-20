@@ -24,7 +24,7 @@
 import { decodeFunctionData, encodeFunctionData, getAddress, hexToBytes, isAddressEqual, type Address, type Hex } from 'viem';
 
 import { checkAccountOrigin, isCloneOf, parseCreationContext } from './account-origin.js';
-import { hasMemberMint, memberMintRecipients, type KycChecker } from './kyc-check.js';
+import { hasMemberMint, hasMemberReprove, MEMBER_REPROVE_SELECTOR, memberMintRecipients, type KycChecker } from './kyc-check.js';
 import { checkCalls, PQ_ACCOUNT_EXEC_ABI, senderLimitPerHour, usesMemberRule } from './calldata-policy.js';
 import { type ChainReader, type PaymasterState } from './chain.js';
 import { type SponsorConfig } from './config.js';
@@ -73,7 +73,7 @@ export function isCanonicalExec(callData: Hex): boolean {
 }
 
 /** MemberSBTv2.reprove(uint256,(bytes,bytes,bytes)) (NonRevocationReproof): the 30-day re-proof. */
-export const REPROVE_SELECTOR = '0xc2f397d9';
+export const REPROVE_SELECTOR = MEMBER_REPROVE_SELECTOR;
 
 /**
  * True when `callData` is exactly execute(mint, 0, <inner>) to the configured mint contract with
@@ -275,6 +275,20 @@ export function createSponsor(deps: SponsorDeps) {
           log('info', 'sponsor.mint_kyc_refused', { sender: op.sender, ...(relayed ? { recipient: who } : {}), verdict });
           refuse('kyc_refused', op.sender);
         }
+      }
+    }
+
+    // MEMBER-TOKEN-064 (owner 2026-12-20, option 1(a)): a member's own re-proof is sponsored only
+    // while identity says they are KYC verified AND paid. A cancellation or an expiry keeps the
+    // leaf, so this (with identity's relay refusing the same) lets an unpaid member's token
+    // lapse. The attestor account's relayed re-proof is gated by identity before it is sent.
+    // One generic reason to the client (no KYC or payment oracle); the detail goes to the log.
+    if (hasMemberReprove(op.callData) && !(config.attestor !== null && isAddressEqual(op.sender, config.attestor.account))) {
+      const verdict = deps.kyc ? await deps.kyc.check(op.sender) : 'kyc_check_unconfigured';
+      const payment = deps.kyc?.payment ? await deps.kyc.payment(op.sender) : 'unknown';
+      if (verdict !== 'verified' || payment !== 'paid') {
+        log('info', 'sponsor.reprove_refused', { sender: op.sender, verdict, payment });
+        refuse('reprove_refused', op.sender);
       }
     }
 
