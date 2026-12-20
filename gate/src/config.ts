@@ -61,6 +61,11 @@ export interface GateConfig {
    * single-op handleOps may exceed 128 KiB (citrate-chain#627); unset = none may.
    */
   mintContract?: string;
+  /**
+   * GATE_LARGE_REPROVE=true (MEMBER-TOKEN-064): a wrapped MemberSBTv2.reprove may be as large as a
+   * mint. Default false; set it only once the chain's transaction-size rule admits it.
+   */
+  largeReprove?: boolean;
   /** Alert when the paymaster's EntryPoint deposit drops below this (wei). */
   paymasterDepositAlertWei: bigint;
   /** Alert when the operator EOA balance drops below this (wei). */
@@ -283,6 +288,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GateConfig {
     redisUrl: redisUrl || 'redis://localhost:6379',
     ...(paymaster ? { paymaster } : {}),
     ...(env.GATE_MINT_CONTRACT?.trim() ? { mintContract: env.GATE_MINT_CONTRACT.trim() } : {}),
+    largeReprove: (env.GATE_LARGE_REPROVE ?? 'false').trim() === 'true',
     paymasterKind,
     ...(entryPoint ? { entryPoint } : {}),
     ...(env.BUNDLER_OPERATOR_ADDRESS

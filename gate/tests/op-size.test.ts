@@ -77,3 +77,23 @@ describe('opSizeVerdict', () => {
     expect(opSizeVerdict(junk, MINT)).toMatchObject({ ok: false });
   });
 });
+
+describe('MEMBER-TOKEN-064: a large wrapped reprove only behind GATE_LARGE_REPROVE', () => {
+  const reproveData = (n: number) => `0xc2f397d9${'ab'.repeat(n)}`;
+  const big = op(execute(MINT, 0, reproveData(622_038)));
+
+  it('refused by default (the chain rule admits only the mint today)', () => {
+    expect(handleOpsCalldata(big).length / 2 - 1).toBeGreaterThan(MAX_TX_DATA_BYTES);
+    expect(opSizeVerdict(big, MINT)).toMatchObject({ ok: false });
+    expect(opSizeVerdict(big, MINT, false)).toMatchObject({ ok: false });
+  });
+
+  it('admitted with the flag, only to the mint contract', () => {
+    expect(opSizeVerdict(big, MINT, true).ok).toBe(true);
+    expect(opSizeVerdict(op(execute('0x' + '33'.repeat(20), 0, reproveData(622_038))), MINT, true)).toMatchObject({ ok: false });
+  });
+
+  it('the flag changes no chain-shared vector verdict', () => {
+    for (const c of V.cases) expect(isWrappedMint(c.data, MINT, false), c.name).toBe(c.wrapped);
+  });
+});

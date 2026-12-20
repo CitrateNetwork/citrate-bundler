@@ -16,6 +16,8 @@ export const MAX_WRAPPED_SIGNATURE_BYTES = 16 * 1024;
 const HANDLE_OPS = '765e827f';
 const EXECUTE = 'b61d27f6';
 const MINT_V2 = '0c8e0e23';
+/** MemberSBTv2.reprove(uint256,(bytes,bytes,bytes)): admitted as large only with `largeReprove`. */
+export const REPROVE = 'c2f397d9';
 
 export interface OpLike {
   sender?: unknown;
@@ -101,15 +103,19 @@ function bytesAt(d: string, at: number): [string, number] | null {
   return [d.slice(start * 2, end * 2), padded];
 }
 
-function isExecuteMint(call: string, mint: string): boolean {
+function isExecuteMint(call: string, mint: string, inner: readonly string[]): boolean {
   if (call.slice(0, 8) !== EXECUTE) return false;
   if (addrAt(call, 4) !== mint || uintAt(call, 36) !== 0 || uintAt(call, 68) !== 0x60) return false;
   const b = bytesAt(call, 100);
-  return b !== null && b[1] * 2 === call.length && b[0].slice(0, 8) === MINT_V2;
+  return b !== null && b[1] * 2 === call.length && inner.includes(b[0].slice(0, 8));
 }
 
-/** citrate-chain tx_size::is_wrapped_mint over handleOps calldata (hex). */
-export function isWrappedMint(dataHex: string, mintAddr: string): boolean {
+/**
+ * citrate-chain tx_size::is_wrapped_mint over handleOps calldata (hex). `largeReprove` also admits
+ * a wrapped MemberSBTv2.reprove (MEMBER-TOKEN-064): set it only once the chain's rule does, or the
+ * chain refuses the bundle.
+ */
+export function isWrappedMint(dataHex: string, mintAddr: string, largeReprove = false): boolean {
   let d: string;
   try {
     d = hexBody(dataHex);
@@ -136,7 +142,7 @@ export function isWrappedMint(dataHex: string, mintAddr: string): boolean {
     if (slot === 3) call = b[0];
     cursor = b[1] - T;
   }
-  return (T + cursor) * 2 === d.length && isExecuteMint(call, mint);
+  return (T + cursor) * 2 === d.length && isExecuteMint(call, mint, largeReprove ? [MINT_V2, REPROVE] : [MINT_V2]);
 }
 
 export interface SizeVerdict {
@@ -146,7 +152,7 @@ export interface SizeVerdict {
 }
 
 /** Whether `op`'s single-op handleOps transaction passes the chain's size rule. */
-export function opSizeVerdict(op: OpLike, mintContract: string | null | undefined): SizeVerdict {
+export function opSizeVerdict(op: OpLike, mintContract: string | null | undefined, largeReprove = false): SizeVerdict {
   let data: string;
   try {
     data = handleOpsCalldata(op);
@@ -157,7 +163,7 @@ export function opSizeVerdict(op: OpLike, mintContract: string | null | undefine
   if (bytes <= MAX_TX_DATA_BYTES) return { ok: true, bytes };
   if (bytes > MAX_LARGE_TX_DATA_BYTES) return { ok: false, bytes, reason: 'op over the chain size cap' };
   if (!mintContract) return { ok: false, bytes, reason: 'op over the chain size cap (no mint contract configured)' };
-  return isWrappedMint(data, mintContract)
+  return isWrappedMint(data, mintContract, largeReprove)
     ? { ok: true, bytes }
     : { ok: false, bytes, reason: 'op over the chain size cap and not exactly a membership mint' };
 }

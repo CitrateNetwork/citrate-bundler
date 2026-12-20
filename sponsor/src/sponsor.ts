@@ -71,17 +71,33 @@ export function isCanonicalExec(callData: Hex): boolean {
   }
 }
 
-/** True when `callData` is exactly execute(mint, 0, mint(...)) to the configured mint contract. */
-export function isMintCall(callData: Hex, mint: Address | null): boolean {
+/** MemberSBTv2.reprove(uint256,(bytes,bytes,bytes)) (NonRevocationReproof): the 30-day re-proof. */
+export const REPROVE_SELECTOR = '0xc2f397d9';
+
+/**
+ * True when `callData` is exactly execute(mint, 0, <inner>) to the configured mint contract with
+ * an inner selector in `selectors` (default: the mint only).
+ */
+export function isMintCall(callData: Hex, mint: Address | null, selectors: readonly string[] = [MINT_V2_SELECTOR]): boolean {
   if (!mint) return false;
   try {
     const d = decodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, data: callData });
     if (d.functionName !== 'execute') return false;
     const [dest, value, data] = d.args;
-    return isAddressEqual(dest, mint) && value === 0n && data.slice(0, 10).toLowerCase() === MINT_V2_SELECTOR;
+    return isAddressEqual(dest, mint) && value === 0n && selectors.includes(data.slice(0, 10).toLowerCase());
   } catch {
     return false;
   }
+}
+
+/**
+ * The calls whose proof makes the op large: the mint always; the re-proof only when
+ * SPONSOR_LARGE_REPROVE=true, which the operator sets only once the chain's transaction-size
+ * rule admits a wrapped re-proof (citrate-chain tx_size; until then the chain refuses it and a
+ * sponsored one would stall the bundler).
+ */
+export function largeMembershipSelectors(largeReprove: boolean): readonly string[] {
+  return largeReprove ? [MINT_V2_SELECTOR, REPROVE_SELECTOR] : [MINT_V2_SELECTOR];
 }
 
 export const ERR_INVALID_PARAMS = -32602;
@@ -143,7 +159,7 @@ export function createSponsor(deps: SponsorDeps) {
 
   /** The paymaster verification gas this op is signed with: the mint setting for a membership mint. */
   function pmVerificationGasFor(op: RpcUserOp): bigint {
-    return isMintCall(op.callData, config.mintContract) ? config.pmVerificationGasMint : config.pmVerificationGas;
+    return isMintCall(op.callData, config.mintContract, largeMembershipSelectors(config.largeReprove)) ? config.pmVerificationGasMint : config.pmVerificationGas;
   }
 
   async function precheck(params: unknown, clientIp: string): Promise<{ op: RpcUserOp; maxCost: bigint; pmVerificationGas: bigint }> {
@@ -178,7 +194,7 @@ export function createSponsor(deps: SponsorDeps) {
     // Owner round 8 item 5: callData over the normal field cap only for a STARK mint,
     // execute(SPONSOR_MINT_CONTRACT, 0, mint(...)); the allow rules still decide below.
     const callBytes = (op.callData.length - 2) / 2;
-    const mint = isMintCall(op.callData, config.mintContract);
+    const mint = isMintCall(op.callData, config.mintContract, largeMembershipSelectors(config.largeReprove));
     if (callBytes > MAX_BYTES_FIELD && !mint) refuse('call_data_too_large', op.sender);
     // REVIEWER-C2 on #19: the chain judges exact bytes, viem's decoder is lenient (trailing
     // bytes, skewed offsets); only callData that re-encodes to itself is sponsored.
@@ -224,13 +240,25 @@ export function createSponsor(deps: SponsorDeps) {
     if (hasMemberMint(op.callData)) {
       const recipients = memberMintRecipients(op.callData);
       if (recipients === null) refuse('mint_call_malformed', op.sender);
-      if (recipients.some((to) => !isAddressEqual(to, op.sender))) refuse('mint_recipient_not_sender', op.sender);
+      // MEMBER-TOKEN-064: identity's attestor account relays a member's mint (the proof binds
+      // `to`, the member's own PQAccount; MemberSBTv2.mint is permissionless), so the member's
+      // device signs nothing after ID verification. Then the KYC asked about is the RECIPIENT's,
+      // each one, and the attestor never mints to itself. Every other sender mints to itself.
+      const relayed = config.attestor !== null && isAddressEqual(op.sender, config.attestor.account);
+      const subjects = relayed ? recipients : [op.sender];
+      if (relayed) {
+        if (recipients.length === 0 || recipients.some((to) => isAddressEqual(to, op.sender))) refuse('mint_recipient_not_member', op.sender);
+      } else if (recipients.some((to) => !isAddressEqual(to, op.sender))) {
+        refuse('mint_recipient_not_sender', op.sender);
+      }
       // REVIEWER-C3 on #25: ONE generic reason to the client for every KYC outcome (stub and
       // sign), so the sponsor is no KYC oracle; the detail goes to the operator log only.
-      const verdict = deps.kyc ? await deps.kyc.check(op.sender) : 'kyc_check_unconfigured';
-      if (verdict !== 'verified') {
-        log('info', 'sponsor.mint_kyc_refused', { sender: op.sender, verdict });
-        refuse('kyc_refused', op.sender);
+      for (const who of subjects) {
+        const verdict = deps.kyc ? await deps.kyc.check(who) : 'kyc_check_unconfigured';
+        if (verdict !== 'verified') {
+          log('info', 'sponsor.mint_kyc_refused', { sender: op.sender, ...(relayed ? { recipient: who } : {}), verdict });
+          refuse('kyc_refused', op.sender);
+        }
       }
     }
 
@@ -240,7 +268,8 @@ export function createSponsor(deps: SponsorDeps) {
     // the on-chain maxCostPerOp still bounds every op.
     const att = config.attestor && isAddressEqual(op.sender, config.attestor.account) ? config.attestor : null;
     if (att && op.maxFeePerGas > att.maxFeePerGasWei) refuse('fee_above_attestor_ceiling', op.sender);
-    const service = att ? att.maxCostPerOpWei : config.maxCostPerOpWei;
+    // A relayed member mint (or re-proof) costs what the member's own would: the member cap.
+    const service = att && !mint ? att.maxCostPerOpWei : config.maxCostPerOpWei;
     const cap = service < state.maxCostPerOp ? service : state.maxCostPerOp;
     if (maxCost === 0n) refuse('zero_cost_op', op.sender);
     if (maxCost > cap) refuse('cost_above_cap', op.sender);

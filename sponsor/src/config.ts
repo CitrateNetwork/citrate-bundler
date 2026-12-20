@@ -118,6 +118,11 @@ export interface SponsorConfig {
   bundleGasLimit: bigint;
   /** Set only with SPONSOR_ATTESTOR_ACCOUNT; its own limit and cap, everyone else the global ones. */
   attestor: AttestorProfile | null;
+  /**
+   * SPONSOR_LARGE_REPROVE=true: a wrapped MemberSBTv2.reprove may be as large as a mint. Off by
+   * default: turn on only after the chain's transaction-size rule admits it (citrate-chain tx_size).
+   */
+  largeReprove: boolean;
 }
 
 export type SponsorEnv = Record<string, string | undefined>;
@@ -218,6 +223,7 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
     backoffMaxSec: int('SPONSOR_BACKOFF_MAX_SEC', 86_400, 1, 7 * 86_400),
     stateCacheMs: int('SPONSOR_STATE_CACHE_MS', 15_000, 0, 300_000),
     attestor: null,
+    largeReprove: bool('SPONSOR_LARGE_REPROVE'),
     mintContract: (env.SPONSOR_MINT_CONTRACT ?? '').trim() ? addr('SPONSOR_MINT_CONTRACT') : null,
     kycStatusUrl: (env.SPONSOR_KYC_STATUS_URL ?? '').trim() || null,
     kycSecretFile: (env.SPONSOR_KYC_STATUS_SECRET_FILE ?? '').trim() || null,
