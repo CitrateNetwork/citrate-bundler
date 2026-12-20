@@ -28,6 +28,8 @@ import { accountOf, baseEnv, CHAIN_ID, creation, ENTRY_POINT, FakeChain, MEMBER_
 const T0 = Date.UTC(2026, 11, 20, 9, 0, 0);
 const CID = toHex(CHAIN_ID);
 const GWEI = 1_000_000_000n;
+/** A test-only service secret, the same fixture as kyc-mint.test.ts. */
+const SHARED_FIXTURE = 'sponsor-kyc-secret-0123456789abcdef';
 
 const reproveCall: Hex = encodeFunctionData({
   abi: PQ_ACCOUNT_EXEC_ABI,
@@ -157,7 +159,7 @@ describe('the HTTP checker reads identity\'s payment field fail closed', () => {
   afterAll(() => server.close());
 
   it('paid and not_paid as said; missing, other values, another account, non-200 or unreachable are unknown', async () => {
-    const c = createKycChecker({ url, secret: 'sponsor-kyc-secret-0123456789abcdef', tls: 'required', allowPlaintextLocal: true });
+    const c = createKycChecker({ url, secret: SHARED_FIXTURE, tls: 'required', allowPlaintextLocal: true });
     const cases: [typeof reply, PaymentVerdict][] = [
       [{ status: 200, body: { account: ACCOUNT, status: 'verified', payment: 'paid' } }, 'paid'],
       [{ status: 200, body: { account: ACCOUNT, status: 'verified', payment: 'not_paid' } }, 'not_paid'],
@@ -172,7 +174,7 @@ describe('the HTTP checker reads identity\'s payment field fail closed', () => {
       reply = r;
       expect(await c.payment!(ACCOUNT)).toBe(want);
     }
-    const dead = createKycChecker({ url: 'http://127.0.0.1:1/membership/kyc-status', secret: 'sponsor-kyc-secret-0123456789abcdef', tls: 'required', allowPlaintextLocal: true });
+    const dead = createKycChecker({ url: 'http://127.0.0.1:1/membership/kyc-status', secret: SHARED_FIXTURE, tls: 'required', allowPlaintextLocal: true });
     expect(await dead.payment!(ACCOUNT)).toBe('unknown');
   });
 });
