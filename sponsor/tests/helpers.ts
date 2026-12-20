@@ -157,6 +157,14 @@ export class FakeChain implements ChainReader {
   async chainId() {
     return CHAIN_ID;
   }
+  /** The chain tip eth_blockNumber reports (the wrapped re-proof clock); null = unreadable. */
+  tip: bigint | null = 722_935n;
+  tipReads = 0;
+  async blockNumber() {
+    this.tipReads += 1;
+    if (this.tip === null) throw new Error('rpc down');
+    return this.tip;
+  }
   async latestTimestamp() {
     if (this.failTime) throw new Error('rpc down');
     return this.chainTime ?? BigInt(Date.UTC(2026, 11, 9, 8, 0, 0) / 1000);

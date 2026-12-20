@@ -61,6 +61,7 @@ export const DEFAULT_PM_VERIFICATION_GAS_MINT = 1_250_000;
 export const MIN_PM_VERIFICATION_GAS = 50_000;
 export const MAX_PM_VERIFICATION_GAS = 2_000_000;
 import { MEMBER_MINT_SELECTOR } from './kyc-check.js';
+import { parseActivationHeight } from './reprove-activation.js';
 
 export interface SponsorConfig {
   production: boolean;
@@ -119,10 +120,12 @@ export interface SponsorConfig {
   /** Set only with SPONSOR_ATTESTOR_ACCOUNT; its own limit and cap, everyone else the global ones. */
   attestor: AttestorProfile | null;
   /**
-   * SPONSOR_LARGE_REPROVE=true: a wrapped MemberSBTv2.reprove may be as large as a mint. Off by
-   * default: turn on only after the chain's transaction-size rule admits it (citrate-chain tx_size).
+   * SPONSOR_REPROVE_ACTIVATION_HEIGHT: the chain's TOK1B height from which a wrapped
+   * MemberSBTv2.reprove may be as large as a mint (citrate-chain
+   * hardening::TOK1B_MEMBERSHIP_REPROVE_HEIGHT). Null (unset): never. Active once the next block
+   * is at or above it, as the node's mempool admits it.
    */
-  largeReprove: boolean;
+  reproveActivationHeight: bigint | null;
 }
 
 export type SponsorEnv = Record<string, string | undefined>;
@@ -165,6 +168,19 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
     const raw = (env[k] ?? '').trim();
     if (raw && raw !== 'true' && raw !== 'false') errors.push(`${k} must be true or false`);
     return raw === 'true';
+  };
+
+  const reproveHeight = (): bigint | null => {
+    // The old operator switch (never deployed) is refused: the chain height decides.
+    if ((env.SPONSOR_LARGE_REPROVE ?? '').trim() !== '') {
+      errors.push('SPONSOR_LARGE_REPROVE is replaced by SPONSOR_REPROVE_ACTIVATION_HEIGHT (the chain height from which a wrapped reprove is large)');
+    }
+    try {
+      return parseActivationHeight(env.SPONSOR_REPROVE_ACTIVATION_HEIGHT, 'SPONSOR_REPROVE_ACTIVATION_HEIGHT') ?? null;
+    } catch (e) {
+      errors.push((e as Error).message);
+      return null;
+    }
   };
 
   const chainIdRaw = str('PAYMASTER_CHAIN_ID');
@@ -223,7 +239,7 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
     backoffMaxSec: int('SPONSOR_BACKOFF_MAX_SEC', 86_400, 1, 7 * 86_400),
     stateCacheMs: int('SPONSOR_STATE_CACHE_MS', 15_000, 0, 300_000),
     attestor: null,
-    largeReprove: bool('SPONSOR_LARGE_REPROVE'),
+    reproveActivationHeight: reproveHeight(),
     mintContract: (env.SPONSOR_MINT_CONTRACT ?? '').trim() ? addr('SPONSOR_MINT_CONTRACT') : null,
     kycStatusUrl: (env.SPONSOR_KYC_STATUS_URL ?? '').trim() || null,
     kycSecretFile: (env.SPONSOR_KYC_STATUS_SECRET_FILE ?? '').trim() || null,

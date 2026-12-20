@@ -16,7 +16,8 @@ export const MAX_WRAPPED_SIGNATURE_BYTES = 16 * 1024;
 const HANDLE_OPS = '765e827f';
 const EXECUTE = 'b61d27f6';
 const MINT_V2 = '0c8e0e23';
-/** MemberSBTv2.reprove(uint256,(bytes,bytes,bytes)): admitted as large only with `largeReprove`. */
+/** MemberSBTv2.reprove(uint256,(bytes,bytes,bytes)): admitted as large only with `largeReprove`
+ * (the chain's re-proof rule is active for the next block: reprove-activation.ts). */
 export const REPROVE = 'c2f397d9';
 
 export interface OpLike {
@@ -112,8 +113,9 @@ function isExecuteMint(call: string, mint: string, inner: readonly string[]): bo
 
 /**
  * citrate-chain tx_size::is_wrapped_mint over handleOps calldata (hex). `largeReprove` also admits
- * a wrapped MemberSBTv2.reprove (MEMBER-TOKEN-064): set it only once the chain's rule does, or the
- * chain refuses the bundle.
+ * a wrapped MemberSBTv2.reprove (tx_size::is_wrapped_membership_proof with the rule): pass true
+ * only once the next block is at or above the chain's activation height, or the chain refuses
+ * the bundle.
  */
 export function isWrappedMint(dataHex: string, mintAddr: string, largeReprove = false): boolean {
   let d: string;

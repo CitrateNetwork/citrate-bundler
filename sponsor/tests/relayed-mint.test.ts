@@ -8,8 +8,8 @@
  *    mint to anyone but itself;
  *  - prices a relayed mint with the member cap (a mint costs what it costs), not the attestor's
  *    small service cap;
- *  - treats a wrapped reprove as large only when SPONSOR_LARGE_REPROVE=true (the chain's
- *    transaction-size rule must admit it first).
+ *  - treats a wrapped reprove as large only once the next block is at or above the chain's
+ *    activation height (SPONSOR_REPROVE_ACTIVATION_HEIGHT; citrate-chain tx_size).
  * Test keys and addresses only.
  */
 import { describe, expect, it } from 'vitest';
@@ -128,30 +128,97 @@ describe('a member mint relayed by the attestor account', () => {
   });
 });
 
-describe('the re-proof is large only behind SPONSOR_LARGE_REPROVE', () => {
-  const reprove = encodeFunctionData({
-    abi: PQ_ACCOUNT_EXEC_ABI,
-    functionName: 'execute',
-    args: [MEMBER_SBT, 0n, `${REPROVE_SELECTOR}${'00'.repeat(96)}` as Hex],
-  });
+describe('the re-proof is large only from the chain activation height (SPONSOR_REPROVE_ACTIVATION_HEIGHT)', () => {
+  const H = 2_400_000n;
+  const reproveCall = (proofBytes: number, dest: Address = MEMBER_SBT, value = 0n): Hex =>
+    encodeFunctionData({
+      abi: PQ_ACCOUNT_EXEC_ABI,
+      functionName: 'execute',
+      args: [dest, value, `${REPROVE_SELECTOR}${'00'.repeat(32)}${'ab'.repeat(proofBytes)}` as Hex],
+    });
+  const reprove = reproveCall(64);
+  const REPROVE_RULES = JSON.stringify([
+    { name: 'membership-mint', target: MEMBER_SBT, selectors: [MINT_SELECTOR] },
+    { name: 'membership-reprove', target: MEMBER_SBT, selectors: [REPROVE_SELECTOR] },
+  ]);
+  /** A relayed STARK-sized re-proof (over the 16 KiB field cap) from the attestor account. */
+  function reproveSetup(tip: bigint | null, height: string | null = H.toString()) {
+    const key = testKey();
+    const chain = new FakeChain(key);
+    chain.tip = tip;
+    const att = creation(7);
+    const attestor = chain.deploy(att);
+    const config = loadConfig(
+      baseEnv({
+        SPONSOR_ALLOW_RULES: REPROVE_RULES,
+        SPONSOR_MINT_CONTRACT: MEMBER_SBT,
+        SPONSOR_ATTESTOR_ACCOUNT: attestor,
+        SPONSOR_ATTESTOR_MAX_FEE_PER_GAS_WEI: GWEI.toString(),
+        SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI: (5_000_000n * GWEI).toString(),
+        ...(height === null ? {} : { SPONSOR_REPROVE_ACTIVATION_HEIGHT: height }),
+      }),
+    );
+    const sponsor = createSponsor({ kyc: mapChecker(new Map(), []), config, key, chain, redis: memRedis(), log: createLogger(() => {}), now: () => T0 });
+    const op = (callData: Hex) =>
+      rpcOp({ sender: attestor, factory: undefined, factoryData: undefined, nonce: '0x1', callGasLimit: '0x16e360', callData });
+    const ctx = { pqAccount: { factoryData: encodeCreateAccount(att) } };
+    return { sponsor, chain, op, ctx, config };
+  }
 
   it('selector is reprove(uint256,(bytes,bytes,bytes))', () => {
     expect(REPROVE_SELECTOR).toBe('0xc2f397d9');
   });
 
-  it('off by default: a wrapped reprove is not a large membership call', () => {
-    expect(loadConfig(baseEnv()).largeReprove).toBe(false);
-    expect(isMintCall(reprove, MEMBER_SBT, largeMembershipSelectors(false))).toBe(false);
-    expect(isMintCall(mintTo(MEMBER_SBT), MEMBER_SBT, largeMembershipSelectors(false))).toBe(true);
+  it('parses the height; unset = never; the old switch and bad values refuse to start', () => {
+    expect(loadConfig(baseEnv()).reproveActivationHeight).toBeNull();
+    expect(loadConfig(baseEnv({ SPONSOR_REPROVE_ACTIVATION_HEIGHT: '2400000' })).reproveActivationHeight).toBe(H);
+    for (const bad of ['0', '-1', '1.5', 'soon', '0x1b7740']) {
+      expect(() => loadConfig(baseEnv({ SPONSOR_REPROVE_ACTIVATION_HEIGHT: bad })), bad).toThrow(/SPONSOR_REPROVE_ACTIVATION_HEIGHT/);
+    }
+    for (const old of ['true', 'false']) {
+      expect(() => loadConfig(baseEnv({ SPONSOR_LARGE_REPROVE: old }))).toThrow(/SPONSOR_LARGE_REPROVE is replaced/);
+    }
   });
 
-  it('on: a wrapped reprove to the mint contract is large; to another contract it is not', () => {
-    expect(loadConfig(baseEnv({ SPONSOR_LARGE_REPROVE: 'true' })).largeReprove).toBe(true);
+  it('the selector lists: the mint always, the re-proof only when the rule is active', () => {
+    expect(isMintCall(reprove, MEMBER_SBT, largeMembershipSelectors(false))).toBe(false);
+    expect(isMintCall(mintTo(MEMBER_SBT), MEMBER_SBT, largeMembershipSelectors(false))).toBe(true);
     expect(isMintCall(reprove, MEMBER_SBT, largeMembershipSelectors(true))).toBe(true);
     expect(isMintCall(reprove, getAddress('0x5b70000000000000000000000000000000000002'), largeMembershipSelectors(true))).toBe(false);
   });
 
-  it('refuses a malformed flag value at start', () => {
-    expect(() => loadConfig(baseEnv({ SPONSOR_LARGE_REPROVE: 'on' }))).toThrow(/SPONSOR_LARGE_REPROVE/);
+  it('before the height a STARK-sized re-proof is refused as too large (the chain would refuse it)', async () => {
+    // next block H - 1: below the height
+    const { sponsor, op, ctx, chain } = reproveSetup(H - 2n);
+    expect(await reason(sponsor.sign([op(reproveCall(600_000)), ENTRY_POINT, CID, ctx], '203.0.113.7'))).toBe('call_data_too_large');
+    expect(chain.tipReads).toBe(1);
+  });
+
+  it('from the height (next block = H) the same re-proof passes the size rules', async () => {
+    const { sponsor, op, ctx } = reproveSetup(H - 1n);
+    expect(await reason(sponsor.sign([op(reproveCall(600_000)), ENTRY_POINT, CID, ctx], '203.0.113.7'))).toBe('ok');
+    const later = reproveSetup(H + 10_000n);
+    expect(await reason(later.sponsor.sign([later.op(reproveCall(600_000)), ENTRY_POINT, CID, later.ctx], '203.0.113.7'))).toBe('ok');
+  });
+
+  it('after the height a look-alike stays refused: another contract, or value', async () => {
+    const { sponsor, op, ctx } = reproveSetup(H + 10n);
+    const other = getAddress('0x5b70000000000000000000000000000000000002');
+    expect(await reason(sponsor.sign([op(reproveCall(600_000, other)), ENTRY_POINT, CID, ctx], '203.0.113.7'))).toBe('call_data_too_large');
+    expect(await reason(sponsor.sign([op(reproveCall(600_000, MEMBER_SBT, 1n)), ENTRY_POINT, CID, ctx], '203.0.113.7'))).toBe('call_data_too_large');
+  });
+
+  it('fails closed: no height configured, or the chain tip unreadable', async () => {
+    const unset = reproveSetup(H + 10n, null);
+    expect(await reason(unset.sponsor.sign([unset.op(reproveCall(600_000)), ENTRY_POINT, CID, unset.ctx], '203.0.113.7'))).toBe('call_data_too_large');
+    expect(unset.chain.tipReads).toBe(0);
+    const down = reproveSetup(null);
+    expect(await reason(down.sponsor.sign([down.op(reproveCall(600_000)), ENTRY_POINT, CID, down.ctx], '203.0.113.7'))).toBe('call_data_too_large');
+  });
+
+  it('a mint is unaffected by the height setting', async () => {
+    const member = accountOf(creation(3));
+    const { sponsor, relayOp, ctx } = setup(new Map([[member, 'verified']]), { SPONSOR_REPROVE_ACTIVATION_HEIGHT: H.toString() });
+    expect(await reason(sponsor.sign([relayOp(member), ENTRY_POINT, CID, ctx], '203.0.113.7'))).toBe('ok');
   });
 });
