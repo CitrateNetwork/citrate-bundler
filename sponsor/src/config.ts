@@ -60,7 +60,7 @@ export const DEFAULT_PM_VERIFICATION_GAS = 150_000;
 export const DEFAULT_PM_VERIFICATION_GAS_MINT = 1_250_000;
 export const MIN_PM_VERIFICATION_GAS = 50_000;
 export const MAX_PM_VERIFICATION_GAS = 2_000_000;
-import { MEMBER_MINT_SELECTOR } from './kyc-check.js';
+import { MEMBER_MINT_SELECTOR, MEMBER_REPROVE_SELECTOR } from './kyc-check.js';
 
 export interface SponsorConfig {
   production: boolean;
@@ -236,6 +236,14 @@ export function loadConfig(env: SponsorEnv): SponsorConfig {
   if (mintAllowed) {
     if (!cfg.kycStatusUrl) errors.push('SPONSOR_KYC_STATUS_URL is required when a rule allows member mints (0x0c8e0e23)');
     if (!cfg.kycSecretFile) errors.push('SPONSOR_KYC_STATUS_SECRET_FILE is required when a rule allows member mints (0x0c8e0e23)');
+  }
+  // MEMBER-TOKEN-064: a member's own re-proof is sponsored only while identity says they are
+  // verified and paid, so a rule open to members' re-proofs (no `senders` list, e.g. not the
+  // attestor-only rule) needs the same check configured.
+  const memberReproveAllowed = allowRules.some((r) => !r.senders && (r.selectors ?? []).some((s) => s.toLowerCase() === MEMBER_REPROVE_SELECTOR));
+  if (memberReproveAllowed) {
+    if (!cfg.kycStatusUrl) errors.push('SPONSOR_KYC_STATUS_URL is required when a rule allows member re-proofs (0xc2f397d9)');
+    if (!cfg.kycSecretFile) errors.push('SPONSOR_KYC_STATUS_SECRET_FILE is required when a rule allows member re-proofs (0xc2f397d9)');
   }
   // PQ-SEND: a `members` rule is decided by the same KYC check (fail closed without it).
   if (allowRules.some((r) => r.members)) {

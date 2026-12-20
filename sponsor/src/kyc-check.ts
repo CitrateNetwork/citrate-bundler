@@ -6,6 +6,11 @@
  * selector `mint(address,(bytes,bytes,bytes),address)` 0x0c8e0e23. `mintByAttestor` is sent only by
  * the attestor account (identity), which applies the same gate itself before it sends.
  *
+ * MEMBER-TOKEN-064 (owner 2026-12-20, option 1(a)): a member's own MemberSBTv2.reprove 0xc2f397d9
+ * also needs identity's `payment: "paid"` (and KYC "verified"). A cancelled or expired member keeps
+ * their leaf, so this refusal (with identity's relay refusing the same) is what lets the token
+ * lapse while they are unpaid; it re-proves on the same leaf once they pay again.
+ *
  * Data source (Rule 7): citrate-identity `GET /membership/kyc-status?account=`, the same
  * KYC person gate as both membership paths (eligibility.ts checkKycPerson). The sponsor
  * authenticates with ITS OWN service secret (`Authorization: Bearer`), one entry of identity's
@@ -46,9 +51,32 @@ export type KycVerdict =
   | 'kyc_ambiguous'
   | 'kyc_unavailable';
 
+/** Whether the member has paid (identity's `payment`, from core-membership); anything but "paid" refuses. */
+export type PaymentVerdict = 'paid' | 'not_paid' | 'unknown';
+
 export interface KycChecker {
   /** The member's verdict; the sponsor proceeds only on "verified". Never throws. */
   check(account: Address): Promise<KycVerdict>;
+  /**
+   * MEMBER-TOKEN-064 (owner 2026-12-20, option 1(a)): the member's payment, from the same
+   * identity answer. Absent (an old checker) answers "unknown", so the sponsor refuses. Never throws.
+   */
+  payment?(account: Address): Promise<PaymentVerdict>;
+}
+
+/** MemberSBTv2.reprove(uint256,(bytes,bytes,bytes)): the 30-day re-proof. */
+export const MEMBER_REPROVE_SELECTOR = '0xc2f397d9';
+
+/** True when any call the op makes is a MemberSBTv2 re-proof. Undecodable = not a call list. */
+export function hasMemberReprove(callData: Hex): boolean {
+  if (callData === '0x') return false;
+  try {
+    const d = decodeFunctionData({ abi: PQ_ACCOUNT_EXEC_ABI, data: callData });
+    const datas: readonly Hex[] = d.functionName === 'execute' ? [d.args[2] as Hex] : (d.args[2] as readonly Hex[]);
+    return datas.some((x) => x.slice(0, 10).toLowerCase() === MEMBER_REPROVE_SELECTOR);
+  } catch {
+    return false;
+  }
 }
 
 /** True when any call the op makes is a MemberSBTv2 member mint. Undecodable = not a call list. */
@@ -201,6 +229,20 @@ export function createKycChecker(opts: KycCheckerOptions): KycChecker {
   }
 
   return {
+    async payment(account) {
+      let r: { status: number; body: unknown };
+      try {
+        r = await get(getAddress(account));
+      } catch {
+        return 'unknown';
+      }
+      if (r.status !== 200 || typeof r.body !== 'object' || r.body === null) return 'unknown';
+      const b = r.body as { account?: unknown; payment?: unknown };
+      if (typeof b.account !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(b.account) || !isAddressEqual(b.account as Address, account)) {
+        return 'unknown';
+      }
+      return b.payment === 'paid' ? 'paid' : b.payment === 'not_paid' ? 'not_paid' : 'unknown';
+    },
     async check(account) {
       let r: { status: number; body: unknown };
       try {
