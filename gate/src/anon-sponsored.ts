@@ -135,8 +135,17 @@ export type AnonRefusal =
   | 'limiter_unavailable'
   | 'op_hash_not_keyless';
 
+export interface AdmittedSend {
+  /** Whole signed operation for deduplication. */
+  opKey: Hex;
+  /** v0.7 EntryPoint hash for public lookups. The account signature is excluded. */
+  userOpHash: Hex;
+  /** The bounded, unique attempt index assigned by the approval limiter. */
+  attempt: number;
+}
+
 export type AnonVerdict =
-  | { ok: true; kind: 'deploy' | 'account' | 'read'; sender?: Address; opKey?: string }
+  | { ok: true; kind: 'deploy' | 'account' | 'read'; sender?: Address; send?: AdmittedSend }
   | { ok: false; reason: AnonRefusal; sender?: string; retryAfterSec?: number };
 
 export const PACKED_USER_OP_COMPONENTS = [
@@ -329,6 +338,31 @@ function sponsorDigestOf(p: ReturnType<typeof packOp>, chainId: bigint, pm: Addr
   );
 }
 
+// EntryPoint v0.7 getUserOpHash. Use the same packed bytes as validatePaymasterUserOp,
+// including the entire paymasterAndData (unlike the sponsor digest), never a caller-supplied
+// hash or one returned by the upstream. The account signature is excluded by the protocol.
+function entryPointHash(p: ReturnType<typeof packOp>, chainId: bigint, entryPoint: Address): Hex {
+  const inner = keccak256(encodeAbiParameters(
+    [
+      { type: 'address' }, { type: 'uint256' }, { type: 'bytes32' }, { type: 'bytes32' },
+      { type: 'bytes32' }, { type: 'uint256' }, { type: 'bytes32' }, { type: 'bytes32' },
+    ],
+    [p.sender, p.nonce, keccak256(p.initCode), keccak256(p.callData),
+      p.accountGasLimits, p.preVerificationGas, p.gasFees, keccak256(p.paymasterAndData)],
+  ));
+  return keccak256(encodeAbiParameters(
+    [{ type: 'bytes32' }, { type: 'address' }, { type: 'uint256' }],
+    [inner, entryPoint, chainId],
+  ));
+}
+
+// Attempt zero retains the original Redis key, including previously admitted hashes.
+// Other account signatures share an EntryPoint hash. Separate slots let an explicit
+// rejection revoke its own grant without touching a concurrent or earlier admission.
+function receiptKey(hash: string, attempt: number): string {
+  return OPHASH_PREFIX + hash.toLowerCase() + (attempt === 0 ? '' : ':' + attempt);
+}
+
 /** Identity of the whole op as the bundler sees it, account signature included. */
 function opIdentity(p: ReturnType<typeof packOp>): Hex {
   return keccak256(encodeAbiParameters([{ type: 'tuple', components: PACKED_USER_OP_COMPONENTS }], [p]));
@@ -409,10 +443,12 @@ export function createAnonGate(deps: AnonGateDeps) {
 
   async function verdict(method: string, params: unknown, ip: string, proofHeader: string | undefined): Promise<AnonVerdict> {
     if (TRACKED_READ_METHODS.has(method)) {
-      const h = Array.isArray(params) ? params[0] : undefined;
+      const h = Array.isArray(params) && params.length === 1 ? params[0] : undefined;
       if (typeof h !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(h)) return { ok: false, reason: 'op_hash_not_keyless' };
       try {
-        if ((await redis.get(OPHASH_PREFIX + h.toLowerCase())) === null) return { ok: false, reason: 'op_hash_not_keyless' };
+        const slots = await Promise.all(Array.from({ length: MAX_APPROVAL_RESENDS + 1 },
+          (_, attempt) => redis.get(receiptKey(h, attempt))));
+        if (!slots.includes('1')) return { ok: false, reason: 'op_hash_not_keyless' };
       } catch {
         return { ok: false, reason: 'limiter_unavailable' };
       }
@@ -469,6 +505,8 @@ export function createAnonGate(deps: AnonGateDeps) {
     let approval: Hex | null = null;
     let opKey: Hex | null = null;
     let approvalTtl = 60;
+    let userOpHash: Hex | null = null;
+    let attempt = 0;
     try {
       if (!implementationVerified) {
         const out = await ethCall(config.factory, encodeFunctionData({ abi: VIEW_ABI, functionName: 'implementation' }));
@@ -496,10 +534,11 @@ export function createAnonGate(deps: AnonGateDeps) {
         if (paused) return { ok: false, reason: 'paymaster_refused', sender };
         if (keccak256(pk).toLowerCase() !== onChainHash.toLowerCase()) return { ok: false, reason: 'sponsor_key_mismatch', sender };
       } else {
+        const packed = packOp(op);
         const data = encodeFunctionData({
           abi: PAYMASTER_VALIDATE_ABI,
           functionName: 'validatePaymasterUserOp',
-          args: [packOp(op), pad('0x00', { size: 32 }), maxCostWei(op)],
+          args: [packed, pad('0x00', { size: 32 }), maxCostWei(op)],
         });
         // The gas is named: the node charges this call's own data (a STARK mint's ~620 KB) before
         // any code runs, and its default for an unnamed gas (1M) is below that.
@@ -514,8 +553,9 @@ export function createAnonGate(deps: AnonGateDeps) {
         const t = await latestTimestamp();
         if (validUntil !== 0n && t >= validUntil) return { ok: false, reason: 'sponsorship_window_closed', sender };
         if (t < validAfter) return { ok: false, reason: 'sponsorship_not_yet_valid', sender };
-        const packed = packOp(op);
-        approval = sponsorDigestOf(packed, await chainId(), paymaster);
+        const network = await chainId();
+        approval = sponsorDigestOf(packed, network, paymaster);
+        userOpHash = entryPointHash(packed, network, entryPoint);
         opKey = opIdentity(packed);
         // Keep the dedupe records until the sponsorship can no longer validate (+1 min), bounded.
         const left = validUntil === 0n ? 86_400n : validUntil - t + 60n;
@@ -546,7 +586,7 @@ export function createAnonGate(deps: AnonGateDeps) {
     // pending -> charged | refused; it is never deleted. Only a CHARGED approval may have uncharged
     // resends (other account signatures); a pending or refused one refuses every other copy for the
     // window, so concurrent copies can never get past the per-account limit.
-    if (approval === null || opKey === null) return { ok: false, reason: 'chain_unavailable', sender };
+    if (approval === null || opKey === null || userOpHash === null) return { ok: false, reason: 'chain_unavailable', sender };
     const opSeenKey = OPSEEN_PREFIX + opKey;
     const approvalKey = APPROVAL_PREFIX + approval;
     try {
@@ -567,6 +607,7 @@ export function createAnonGate(deps: AnonGateDeps) {
         const resends = await redis.incr(RESENDS_PREFIX + approval);
         if (resends === 1) await redis.expire(RESENDS_PREFIX + approval, approvalTtl);
         if (resends > MAX_APPROVAL_RESENDS) return { ok: false, reason: 'approval_resend_limit', sender };
+        attempt = resends;
       }
     } catch {
       return { ok: false, reason: 'limiter_unavailable', sender };
@@ -574,7 +615,7 @@ export function createAnonGate(deps: AnonGateDeps) {
 
     if (op.factory !== null) await writeMemo(sender, op.factoryData);
     else if (proofData !== null) await writeMemo(sender, proofData);
-    return { ok: true, kind, sender, opKey };
+    return { ok: true, kind, sender, send: { opKey, userOpHash, attempt } };
   }
 
   /** The bundler refused the op: the same bytes may be sent again (the approval stays charged). */
@@ -586,17 +627,29 @@ export function createAnonGate(deps: AnonGateDeps) {
     }
   }
 
-  /** The bundler accepted a keyless op: its hash becomes readable without a key. */
-  async function recordAdmittedHash(hash: unknown): Promise<void> {
-    if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash)) return;
+  // Commit the keyless admission before crossing the upstream boundary, after all
+  // checks. Uncertain delivery (including a gate restart) must retain both records.
+  // NX prevents us from taking ownership of an existing or legacy admission.
+  async function reserveLookup(send: AdmittedSend): Promise<boolean> {
     try {
-      await redis.set(OPHASH_PREFIX + hash.toLowerCase(), '1', 'EX', OP_HASH_TTL_SEC);
+      return await redis.set(receiptKey(send.userOpHash, send.attempt), '1', 'EX', OP_HASH_TTL_SEC, 'NX') === 'OK';
     } catch {
-      // Not readable keyless then; the member can still read the receipt from the chain.
+      return false;
     }
   }
 
-  return { verdict, release, recordAdmittedHash };
+  async function refused(send: AdmittedSend): Promise<boolean> {
+    try {
+      await redis.del(receiptKey(send.userOpHash, send.attempt));
+      await release(send.opKey);
+      return true;
+    } catch {
+      // Keep duplicate protection if cleanup failed. The marker expires with its TTL.
+      return false;
+    }
+  }
+
+  return { verdict, release, reserveLookup, refused };
 }
 
 export type AnonGate = ReturnType<typeof createAnonGate>;

@@ -10,9 +10,9 @@
 ## What it is
 
 `citrate-bundler` is a Docker-compose stack of four services: the upstream
-**eth-infinitism** bundler (Apache-2.0, vendored unmodified), a thin Citrate
+**eth-infinitism** bundler (Apache-2.0, pinned with local patches), a thin Citrate
 **gate** sidecar (`bk_` API keys, per-IP + per-key rate limits, a paymaster
-pre-check, `/metrics`), **Redis** (the gate's counters + pre-check cache), and
+pre-check, `/metrics`), **Redis** (limits, key digests and receipt lookup grants), and
 **Caddy** (public TLS + edge rate limit). It submits batched UserOps to the
 ERC-4337 v0.7 **EntryPoint** deployed on chain **40204**, paying gas from a funded
 operator EOA that users' paymaster/UserOp reimburses.
@@ -27,8 +27,8 @@ operator EOA that users' paymaster/UserOp reimburses.
 # Docker + Compose v2
 # https://docs.docker.com/engine/install/  (then `docker compose version`)
 
-# For local gate development only (optional): Node 20 + npm
-#   node --version   # v20.x
+# For local gate development only (optional): Node 24.7+ and npm
+#   node --version   # v24.7.0 or newer
 
 # Tools for the smoke test
 sudo apt-get install -y curl jq
@@ -47,7 +47,7 @@ cd citrate-bundler
 docker compose build           # builds the bundler + gate images
 
 # Iterate on the gate alone:
-cd gate && npm install && npm run dev    # tsx dev server on GATE_PORT (3001)
+cd gate && npm ci && npm run dev    # tsx dev server on GATE_PORT (3001)
 ```
 
 ## Run locally
@@ -97,6 +97,11 @@ Public endpoints (through Caddy → gate → bundler): `POST /rpc` (JSON-RPC 2.0
 `GET /health` (Caddy liveness "ok"), `GET /healthz` (composite). The gate enforces
 a strict ERC-4337 method allow-list; `debug_bundler_*` and everything else are
 rejected at the edge with `-32601`.
+
+For sponsored member transfers, save the approved EntryPoint operation hash before
+submitting. If the response is lost, look up that same hash and reconcile the
+transaction before considering another send. See [receipt recovery](DEPLOY.md#receipt-recovery)
+for the seven-day access window, Redis requirements and failure handling.
 
 > **Boot guard (BUN-B-001):** an `--unsafe` bundler on an anonymous `/rpc` door is
 > a funds-loss DoS. The stack **refuses to boot** when `BUNDLER_UNSAFE=true` AND

@@ -16,8 +16,7 @@ on the host only.
 
 - **eth-infinitism v0.7 reference bundler** (Apache 2.0) packaged
   into a runnable Docker image by this repo's Dockerfile.
-- **Redis** (state for the Citrate auth sidecar landing in WP-4
-  slice B — not yet wired in this commit).
+- **Redis** for gate admission records, key digests and limits.
 - **Caddy** terminating TLS for `bundler.citrate.ai`.
 
 ## Prereqs
@@ -105,7 +104,7 @@ curl -s -X POST https://bundler.citrate.ai/rpc \
 
 | Volume | What's in it | Backup |
 |---|---|---|
-| `redis_data` | rate-limit + cache state for the auth sidecar (when it lands) | Optional — ephemeral; rebuilds on restart |
+| `redis_data` | Gate admissions, deduplication, key digests and limits | Retain the append-only volume across restarts. Protect backups as access-control data. |
 | `caddy_data` | TLS cert + ACME state | `tar -cz` then off-host |
 | `caddy_config` | Caddy auto-generated config | Together with caddy_data |
 
@@ -375,7 +374,7 @@ With `GATE_ANON_SPONSORED=true` the gate admits callers WITHOUT a `bk_` key for:
 - `eth_getUserOperationReceipt`, `eth_getUserOperationByHash` only for the hashes
   of ops admitted through this keyless path (kept 7 days); any other hash needs a key.
 
-Every other method, and any op that fails a check, needs a key; a presented key
+Every other method, and any op that fails a check, needs a key. A presented key
 that is invalid is refused and never falls back to keyless. Factory origin:
 a first-op deploy proves itself (`factory`/`factoryData` = `createAccount`, CREATE2
 address = sender); a deployed account sends its `createAccount` calldata once in
@@ -405,6 +404,30 @@ The creation-proof memo is written only for an admitted send, at most 16 KiB, ke
 op is known code (the pinned factory, a clone of the pinned PQAccount, our
 paymaster), and the paymaster deposit spend is bounded by the sponsor's caps,
 budget and per-account limits. `GATE_REQUIRE_API_KEY` stays `true`.
+
+#### Receipt recovery
+
+After the anonymous admission, simulation and deposit checks, the gate derives the
+EntryPoint v0.7 operation hash locally from the packed operation, chain ID and pinned
+EntryPoint. It requires Redis to acknowledge the seven-day lookup grant before relay.
+If that write fails the operation stays local and the gate returns `-32003` with
+`operation not relayed`. Monitor `bundler_gate_sponsored_op_rejects_total` with reason
+`receipt_store_unavailable`. Estimates and API-key submissions do not issue grants.
+
+The operation hash excludes the account signature. Each of the bounded signature
+attempts has a separate Redis slot. An explicit matching validation refusal removes
+only that attempt's grant and duplicate record. A lost response, upstream error,
+malformed reply or wrong hash leaves delivery uncertain. The gate returns
+`-32003`, preserves lookup by the original hash, keeps the duplicate guard for the
+sponsorship window and never automatically resends. Check the original operation
+against its chain event before any retry. A change of nonce alone cannot identify it.
+
+The first slot remains compatible with existing seven-day grants. Upgrade gate
+instances together so all readers recognize the additional slots. Preserve the
+Redis volume. The gate cannot reconstruct missing historical grants from a hash
+provided by a caller. For an old `op_hash_not_keyless` result, reconcile the approved
+operation against the EntryPoint event and transaction. Keep authenticated receipt
+access with authorized operators. Never distribute an operator key with a client.
 
 Go-day steps (OWNER; live host change, after the sponsor is up and chain#646 is live so
 simulation of PQAccount ops works on the node):

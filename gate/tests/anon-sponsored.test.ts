@@ -30,6 +30,7 @@ import {
   type Hex,
 } from 'viem';
 
+import { getUserOperationHash, type UserOperation } from 'viem/account-abstraction';
 import { createGateHandler } from '../src/server.js';
 import { createGateMetrics, type Metrics } from '../src/metrics.js';
 import { mintApiKey } from '../src/apikeys.js';
@@ -107,7 +108,7 @@ function chainAnswer(method: string, params: unknown[]): { result?: unknown; err
   if (to === FACTORY.toLowerCase() && call.data === SEL_IMPLEMENTATION) {
     return { result: pad(factoryImpl.toLowerCase() as Hex, { size: 32 }) };
   }
-  if (call.data.startsWith(SEL_BALANCE_OF)) return { result: pad(toHex(10n ** 18n), { size: 32 }) };
+  if (call.data.startsWith(SEL_BALANCE_OF)) return { result: pad(toHex(deposit), { size: 32 }) };
   // Execution-phase simulation (STARK-SOAK F4): a first-op deploy's inner call to MEMBER_SBT from
   // the sender, or the EntryPoint's call into a deployed sender.
   if (to === MEMBER_SBT.toLowerCase() || (call.from?.toLowerCase() === ENTRY_POINT.toLowerCase() && to !== PAYMASTER.toLowerCase())) {
@@ -194,7 +195,24 @@ let gateUrl = '';
 let redis: InstanceType<typeof RedisMock>;
 let metrics: Metrics;
 const upstreamMethods: string[] = [];
-let sendCount = 0;
+// Independent v0.7 reference for the gate's packed operation hash, including factory and sponsor.
+function hashOf(raw: unknown): Hex {
+  const op = { ...(raw as Record<string, unknown>) };
+  for (const field of [
+    'nonce', 'callGasLimit', 'verificationGasLimit', 'preVerificationGas', 'maxFeePerGas',
+    'maxPriorityFeePerGas', 'paymasterVerificationGasLimit', 'paymasterPostOpGasLimit',
+  ]) {
+    if (op[field] !== undefined) op[field] = BigInt(op[field] as string);
+  }
+  return getUserOperationHash({
+    entryPointAddress: ENTRY_POINT, entryPointVersion: '0.7', chainId: 40204,
+    userOperation: op as UserOperation<'0.7'>,
+  });
+}
+let responseFault: 'none' | 'lost' | 'hash' | 'malformed' | 'id' | 'error' | 'bad_status' = 'none';
+let markerSeenBeforeRelay: boolean | undefined;
+let beforeReply: (() => Promise<void>) | undefined;
+let deposit = 10n ** 18n;
 let upstreamSendError = false;
 
 function startServer(handle: (method: string, params: unknown[]) => { result?: unknown; error?: unknown }): Promise<{ server: Server; url: string }> {
@@ -202,10 +220,22 @@ function startServer(handle: (method: string, params: unknown[]) => { result?: u
     const server = createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
-      req.on('end', () => {
+      req.on('end', async () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         const out = handle(body.method, body.params ?? []);
-        res.writeHead(200, { 'content-type': 'application/json' });
+        if (body.method === 'eth_sendUserOperation') {
+          markerSeenBeforeRelay = (await redis.get('bundler:anon:ophash:' + hashOf(body.params[0]))) !== null;
+          await beforeReply?.();
+          if (responseFault === 'lost') return res.destroy();
+          if (responseFault === 'hash') out.result = '0x' + 'bc'.repeat(32);
+          if (responseFault === 'malformed') return res.end('{');
+          if (responseFault === 'id') body.id++;
+          if (responseFault === 'error') {
+            delete out.result;
+            out.error = { code: -32603, message: 'internal error' };
+          }
+        }
+        res.writeHead(responseFault === 'bad_status' && body.method === 'eth_sendUserOperation' ? 503 : 200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, ...out }));
       });
     });
@@ -273,7 +303,9 @@ const send = (op: unknown, headers: Record<string, string> = {}) => rpc('eth_sen
 beforeAll(async () => {
   upstream = await startServer((method, params) => {
     upstreamMethods.push(method);
-    if (method === 'eth_sendUserOperation') return { result: upstreamSendError ? undefined : `0x${(++sendCount).toString(16).padStart(64, '0')}`, ...(upstreamSendError ? { error: { code: -32500, message: 'AA24 signature error' } } : {}) };
+    if (method === 'eth_sendUserOperation') {
+      return upstreamSendError ? { error: { code: -32500, message: 'AA24 signature error' } } : { result: hashOf(params[0]) };
+    }
     if (method === 'eth_getUserOperationReceipt' || method === 'eth_getUserOperationByHash') return { result: { userOpHash: (params as string[])[0] } };
     if (method === 'eth_estimateUserOperationGas') return { result: { preVerificationGas: '0x1' } };
     if (method === 'eth_supportedEntryPoints') return { result: [ENTRY_POINT] };
@@ -299,6 +331,10 @@ beforeEach(async () => {
   paymasterCallGas.length = 0;
   upstreamMethods.length = 0;
   upstreamSendError = false;
+  responseFault = 'none';
+  markerSeenBeforeRelay = undefined;
+  beforeReply = undefined;
+  deposit = 10n ** 18n;
   simRevert = false;
   simDown = false;
   simCalls.length = 0;
@@ -503,6 +539,128 @@ describe('anonymous access: admitted for sponsored block-0 factory ops', () => {
     for (const k of ['paymaster', 'paymasterVerificationGasLimit', 'paymasterPostOpGasLimit', 'paymasterData']) delete op[k];
     const r = await send(op, { authorization: `Bearer ${key}` });
     expect(r.error).toBeUndefined();
+  });
+});
+
+describe('keyless receipt association across the upstream boundary', () => {
+  const receipt = (hash: string) => rpc('eth_getUserOperationReceipt', [hash]);
+  const lookup = (hash: string) => rpc('eth_getUserOperationByHash', [hash]);
+
+  it('binds the locally derived hash before relay and preserves it across gate restarts', async () => {
+    const op = deployOp(119, { nonce: '0x10000000000000001', maxPriorityFeePerGas: '0x1' });
+    const hash = hashOf(op);
+    expect((await send(op)).result).toBe(hash);
+    expect(markerSeenBeforeRelay).toBe(true);
+    await startGate(anonConfig());
+    expect((await receipt(hash)).result).toEqual({ userOpHash: hash });
+    const marker = 'bundler:anon:ophash:' + hash;
+    expect(await redis.ttl(marker)).toBeGreaterThan(604790);
+    await redis.del(marker);
+    expect((await lookup(hash)).error?.code).toBe(-32001);
+  });
+
+  it.each(['lost', 'hash', 'malformed', 'id', 'error', 'bad_status'] as const)(
+    'keeps exactly the admitted operation readable and deduplicated on %s', async (fault) => {
+      const op = accountOp(118, { maxPriorityFeePerGas: '0x2' });
+      code.set(accountOf(creation(118)).toLowerCase(), cloneRuntime(IMPL));
+      const headers = { 'x-citrate-pq-account-creation': encodeCreateAccount(creation(118)) };
+      const hash = hashOf(op);
+      responseFault = fault;
+      const r = await send(op, headers);
+      expect(r.error?.code).toBe(-32003);
+      expect(r.result).toBeUndefined();
+      expect((await receipt(hash)).result).toEqual({ userOpHash: hash });
+      expect((await lookup(hash)).error).toBeUndefined();
+      expect((await lookup('0x' + 'bc'.repeat(32))).error?.code).toBe(-32001);
+      expect((await send(op, headers)).error?.message).toMatch(/duplicate_op/);
+      expect(upstreamMethods.filter(m => m === 'eth_sendUserOperation')).toHaveLength(1);
+    },
+  );
+
+  it.each(['throw', 'noack'])('refuses before relay on marker storage failure (%s)', async (fault) => {
+    const op = deployOp(117);
+    const original = redis.set.bind(redis);
+    redis.set = ((key: string, ...args: unknown[]) => {
+      if (key.startsWith('bundler:anon:ophash:')) {
+        if (fault === 'throw') throw Error('storage unavailable');
+        return Promise.resolve(null);
+      }
+      return Reflect.apply(original, redis, [key, ...args]);
+    }) as typeof redis.set;
+    const result = await send(op);
+    expect(result.error?.message).toMatch(/not relayed/);
+    expect((await receipt(hashOf(op))).error?.code).toBe(-32001);
+    expect(upstreamMethods).toEqual([]);
+    redis.set = original;
+    expect((await send(op)).result).toBe(hashOf(op));
+  });
+
+  it('does not grant lookup for estimates, keyed sends, simulation failure or failed precheck', async () => {
+    const op = deployOp(115, { callData: execMint(), callGasLimit: '0x1312d00' });
+    const hash = hashOf(op);
+    await rpc('eth_estimateUserOperationGas', [op, ENTRY_POINT]);
+    expect((await receipt(hash)).error?.code).toBe(-32001);
+    simRevert = true;
+    expect((await send(op)).error?.code).toBe(-32521);
+    simRevert = false;
+    deposit = 0n;
+    expect((await send(op)).error?.code).toBe(-32002);
+    expect((await receipt(hash)).error?.code).toBe(-32001);
+    deposit = 1n;
+    const key = await mintApiKey(redis as never, 'test');
+    expect((await send(op, { authorization: 'Bearer ' + key })).result).toBe(hash);
+    expect((await lookup(hash)).error?.code).toBe(-32001);
+  });
+
+  it('never replaces or removes a prior grant on a reservation collision', async () => {
+    const op = deployOp(121);
+    const hash = hashOf(op);
+    const key = 'bundler:anon:ophash:' + hash;
+    await redis.set(key, '1', 'EX', 120);
+    expect((await send(op)).error?.message).toMatch(/not relayed/);
+    expect(upstreamMethods).toEqual([]);
+    expect(await redis.ttl(key)).toBeLessThanOrEqual(120);
+    expect((await receipt(hash)).result).toEqual({ userOpHash: hash });
+    expect((await rpc('eth_getUserOperationByHash', [hash, '0x00'])).error?.code).toBe(-32001);
+  });
+
+  it('a late upstream refusal cannot revoke a concurrent acceptance with the same hash', async () => {
+    const op = deployOp(120);
+    const hash = hashOf(op);
+    let release!: () => void;
+    let observe!: () => void;
+    const firstAtUpstream = new Promise<void>(resolve => { observe = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    beforeReply = () => {
+      beforeReply = undefined;
+      observe();
+      return held;
+    };
+    upstreamSendError = true;
+    const first = send(op);
+    await firstAtUpstream;
+    upstreamSendError = false;
+    try {
+      expect((await send({ ...op, signature: '0x4567' })).result).toBe(hash);
+    } finally {
+      release();
+    }
+    expect((await first).error?.code).toBe(-32500);
+    expect(await redis.get('bundler:anon:ophash:' + hash)).toBeNull();
+    expect((await receipt(hash)).result).toEqual({ userOpHash: hash });
+  });
+
+  it('revokes only an explicitly refused attempt, preserving a previous accepted signature variant', async () => {
+    const op = deployOp(116);
+    const hash = hashOf(op);
+    upstreamSendError = true;
+    expect((await send(op)).error?.code).toBe(-32500);
+    expect((await receipt(hash)).error?.code).toBe(-32001);
+    upstreamSendError = false;
+    expect((await send(op)).result).toBe(hash);
+    upstreamSendError = true;
+    expect((await send({ ...op, signature: '0x1235' })).error?.code).toBe(-32500);
+    expect((await receipt(hash)).result).toEqual({ userOpHash: hash });
   });
 });
 

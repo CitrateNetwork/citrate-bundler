@@ -29,7 +29,7 @@ import { log } from './log.js';
 import { opSizeVerdict, type OpLike } from './op-size.js';
 import { createReproveClock, type ReproveClock } from './reprove-activation.js';
 import { DEFAULT_MAX_SPONSORED_OP_GAS, simulateInnerCalls, sponsoredOpGas } from './inner-sim.js';
-import { ANON_OP_METHODS, ANON_READ_METHODS, CREATION_HEADER, createAnonGate, type AnonGate } from './anon-sponsored.js';
+import { ANON_OP_METHODS, ANON_READ_METHODS, CREATION_HEADER, createAnonGate, type AdmittedSend, type AnonGate } from './anon-sponsored.js';
 
 /**
  * BUN-B-012: the gate proxies *any* JSON-RPC method to the upstream bundler,
@@ -152,6 +152,25 @@ function bearerToken(req: IncomingMessage): string | undefined {
   if (typeof auth !== 'string') return undefined;
   const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
   return m?.[1]?.trim();
+}
+
+// Only a matching, well-formed validation refusal is safe to release. An HTTP
+// error, internal error, malformed reply or unexpected hash leaves delivery unknown.
+function sendOutcome(body: string, id: JsonRpcRequest['id'], send: AdmittedSend): 'accepted' | 'refused' | 'unknown' {
+  try {
+    const reply = JSON.parse(body);
+    if (reply?.jsonrpc !== '2.0' || reply.id !== id) return 'unknown';
+    if (!('error' in reply) && typeof reply.result === 'string' && /^0x[0-9a-fA-F]{64}$/.test(reply.result) &&
+        reply.result.toLowerCase() === send.userOpHash) {
+      return 'accepted';
+    }
+    const code = reply.error?.code;
+    if (!('result' in reply) && typeof reply.error?.message === 'string' && Number.isInteger(code) &&
+        (code === -32602 || (code <= -32500 && code >= -32508))) return 'refused';
+  } catch {
+    // A partial response does not tell us whether the operation was accepted.
+  }
+  return 'unknown';
 }
 
 /** Build the request handler (exported so tests drive it without sockets). */
@@ -393,7 +412,7 @@ export function createGateHandler(deps: GateDeps) {
     }
 
     // ── Anonymous rule (owner decision 2026-12-09T20:09Z) ──────────
-    let anonOpKey: string | undefined;
+    let send: AdmittedSend | undefined;
     if (anonymous && anon) {
       const proof = req.headers[CREATION_HEADER];
       const v = await anon.verdict(method, rpc.params, ip, typeof proof === 'string' ? proof : undefined);
@@ -421,7 +440,7 @@ export function createGateHandler(deps: GateDeps) {
         return;
       }
       metrics.inc('bundler_gate_anon_admitted_total', { method, kind: v.kind });
-      anonOpKey = v.opKey;
+      send = v.send;
       if (v.kind !== 'read') log('info', 'anonymous admitted', { ip, method, sender: v.sender, kind: v.kind });
     }
 
@@ -434,7 +453,7 @@ export function createGateHandler(deps: GateDeps) {
       const names = typeof op.paymaster === 'string' && op.paymaster.toLowerCase() === config.paymaster.toLowerCase();
       if (names) {
         const drop = async (code: number, message: string, reason: string): Promise<void> => {
-          if (anon && anonOpKey !== undefined) await anon.release(anonOpKey);
+          if (anon && send) await anon.release(send.opKey);
           metrics.inc('bundler_gate_sponsored_op_rejects_total', { reason });
           log('warn', 'sponsored op dropped', { ip, sender: op.sender, reason, anonymous });
           rpcError(res, id, code, message);
@@ -472,6 +491,7 @@ export function createGateHandler(deps: GateDeps) {
         op,
       );
       if (!check.ok) {
+        if (anon && send) await anon.release(send.opKey);
         metrics.inc('bundler_gate_precheck_rejects_total');
         log('warn', 'paymaster precheck reject', { ip, sender: op.sender, reason: check.reason });
         rpcError(res, id, -32002, `paymaster precheck: ${check.reason}`);
@@ -479,6 +499,15 @@ export function createGateHandler(deps: GateDeps) {
       }
       if (check.reason) {
         log('warn', 'paymaster precheck degraded', { reason: check.reason });
+      }
+    }
+
+    if (anonymous && method === 'eth_sendUserOperation') {
+      if (!anon || !send || !(await anon.reserveLookup(send))) {
+        if (anon && send) await anon.release(send.opKey);
+        metrics.inc('bundler_gate_sponsored_op_rejects_total', { reason: 'receipt_store_unavailable' });
+        rpcError(res, id, -32003, 'receipt tracking unavailable; operation not relayed');
+        return;
       }
     }
 
@@ -491,18 +520,16 @@ export function createGateHandler(deps: GateDeps) {
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       });
       const body = await upstream.text();
-      if (anon && anonOpKey !== undefined) {
-        // Keyless send: the accepted op's hash becomes keyless-readable; a refused op may be
-        // sent again unchanged (REVIEWER-C3 C3-2 dedupe releases it).
-        let accepted: unknown;
-        try {
-          const j = JSON.parse(body) as { result?: unknown; error?: unknown };
-          accepted = upstream.ok && j.error === undefined ? j.result : undefined;
-        } catch {
-          accepted = undefined;
+      if (anon && send) {
+        const result = upstream.ok ? sendOutcome(body, id, send) : 'unknown';
+        if (result === 'unknown') {
+          metrics.inc('bundler_gate_upstream_errors_total');
+          rpcError(res, id, -32003, 'operation delivery uncertain; check the receipt before any retry');
+          return;
         }
-        if (accepted !== undefined) await anon.recordAdmittedHash(accepted);
-        else await anon.release(anonOpKey);
+        if (result === 'refused' && !(await anon.refused(send))) {
+          metrics.inc('bundler_gate_anon_refused_total', { reason: 'receipt_cleanup_failed' });
+        }
       }
       metrics.inc('bundler_gate_requests_total', {
         method,
@@ -519,10 +546,11 @@ export function createGateHandler(deps: GateDeps) {
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(body);
     } catch (err) {
-      if (anon && anonOpKey !== undefined) await anon.release(anonOpKey);
+      // Sending may have succeeded before the socket closed. Keep both the
+      // receipt authorization and the original signed-operation duplicate guard.
       metrics.inc('bundler_gate_upstream_errors_total');
-      log('error', 'upstream unreachable', { method, err: String(err) });
-      rpcError(res, id, -32003, 'bundler upstream unreachable');
+      log('error', 'upstream unreachable', { method, ...(send ? {} : { err: String(err) }) });
+      rpcError(res, id, -32003, send ? 'operation delivery uncertain; check the receipt before any retry' : 'bundler upstream unreachable');
     }
   };
 }
