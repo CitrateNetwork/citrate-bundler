@@ -26,7 +26,7 @@ import { decodeFunctionData, encodeFunctionData, getAddress, hexToBytes, isAddre
 import { checkAccountOrigin, isCloneOf, parseCreationContext } from './account-origin.js';
 import { hasMemberMint, hasMemberReprove, MEMBER_REPROVE_SELECTOR, memberMintRecipients, type KycChecker } from './kyc-check.js';
 import { checkCalls, PQ_ACCOUNT_EXEC_ABI, senderLimitPerHour, usesMemberRule } from './calldata-policy.js';
-import { type ChainReader, type PaymasterState } from './chain.js';
+import { RpcError, type ChainReader, type PaymasterState } from './chain.js';
 import { type SponsorConfig } from './config.js';
 import { createReproveClock } from './reprove-activation.js';
 import { hitRate, reserveBudget, type LimitsRedis } from './limits.js';
@@ -136,6 +136,35 @@ export interface PaymasterResult {
   isFinal?: boolean;
 }
 
+/**
+ * Safe structured fields for an RPC/chain failure log (citrate-bundler#31): reports error class,
+ * failure kind, HTTP status, JSON-RPC error code, and network errno code without ever logging the
+ * RPC URL or raw error message.
+ */
+export function chainErrorFields(stage: string, e: unknown): Record<string, unknown> {
+  const errorClass = e instanceof Error ? e.name || e.constructor.name || 'Error' : typeof e;
+  if (e instanceof RpcError) {
+    return {
+      stage,
+      errorClass,
+      kind: e.kind ?? 'unknown',
+      ...(e.httpStatus !== undefined ? { httpStatus: e.httpStatus } : {}),
+      ...(e.rpcCode !== undefined ? { rpcCode: e.rpcCode } : {}),
+      ...(e.causeCode !== undefined ? { causeCode: e.causeCode } : {}),
+    };
+  }
+  const causeCode =
+    typeof e === 'object' && e !== null && typeof (e as { code?: unknown }).code === 'string'
+      ? (e as { code: string }).code
+      : undefined;
+  return {
+    stage,
+    errorClass,
+    kind: 'unknown',
+    ...(causeCode !== undefined ? { causeCode } : {}),
+  };
+}
+
 export function createSponsor(deps: SponsorDeps) {
   const { config, key, chain, redis, log } = deps;
   const now = deps.now ?? Date.now;
@@ -225,8 +254,8 @@ export function createSponsor(deps: SponsorDeps) {
     let state: PaymasterState;
     try {
       state = await paymasterState();
-    } catch {
-      log('error', 'sponsor.chain_unavailable', {});
+    } catch (e) {
+      log('error', 'sponsor.chain_unavailable', chainErrorFields('paymasterState', e));
       throw new SponsorError(ERR_REFUSED, 'chain_unavailable');
     }
     if (state.paused) refuse('paymaster_paused');
@@ -319,8 +348,8 @@ export function createSponsor(deps: SponsorDeps) {
     let t: bigint;
     try {
       t = await chain.latestTimestamp();
-    } catch {
-      log('error', 'sponsor.chain_unavailable', {});
+    } catch (e) {
+      log('error', 'sponsor.chain_unavailable', chainErrorFields('latestTimestamp', e));
       throw new SponsorError(ERR_REFUSED, 'chain_unavailable');
     }
     if (config.maxChainClockDriftSec !== null) {
@@ -366,8 +395,8 @@ export function createSponsor(deps: SponsorDeps) {
       let v: 'ok' | 'revert';
       try {
         v = await chain.simulate(r);
-      } catch {
-        log('error', 'sponsor.mint_simulation_unavailable', { sender: op.sender });
+      } catch (e) {
+        log('error', 'sponsor.mint_simulation_unavailable', { sender: op.sender, ...chainErrorFields('simulate', e) });
         refuse('mint_simulation_unavailable', op.sender);
       }
       if (v === 'revert') refuse('mint_would_revert', op.sender);
@@ -427,7 +456,8 @@ export function createSponsor(deps: SponsorDeps) {
       let onChain: Hex;
       try {
         onChain = await chain.sponsorDigest(packed);
-      } catch {
+      } catch (e) {
+        log('error', 'sponsor.chain_unavailable', chainErrorFields('sponsorDigest', e));
         throw new SponsorError(ERR_REFUSED, 'chain_unavailable');
       }
       if (onChain.toLowerCase() !== digest.toLowerCase()) {
