@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { RPC_CLIENT_TIMEOUT_MS, RpcError, createRpc, createRpcPost } from '../src/pq-rpc.js';
 
-type Shape = 'ok' | 'close-after-headers' | 'close-mid-body' | 'stall' | 'trickle' | 'oversize' | 'not-json';
+type Shape = 'ok' | 'close-after-headers' | 'close-mid-body' | 'stall' | 'trickle' | 'oversize' | 'not-json' | 'http-502' | 'rpc-err';
 
 let server: Server;
 let base: string;
@@ -41,6 +41,12 @@ beforeAll(async () => {
       } else if (shape === 'oversize') {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(Buffer.alloc((1 << 20) + 1024, 0x20));
+      } else if (shape === 'http-502') {
+        res.writeHead(502, { 'content-type': 'text/plain' });
+        res.end('Bad Gateway');
+      } else if (shape === 'rpc-err') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'busy' } }));
       } else {
         res.end('<html>');
       }
@@ -106,10 +112,28 @@ describe('pq-rpc: every call settles inside its deadline', () => {
   });
 });
 
-describe('pq-rpc: the client bound', () => {
+describe('pq-rpc: the client bound and structured failure metadata', () => {
   it('the client (createRpc) allows 10 s for a whole call, the bound the gate gives the same simulation', async () => {
     expect(RPC_CLIENT_TIMEOUT_MS).toBe(10_000);
     const rpc = createRpc({ url: `${base}/ok`, tls: 'required', allowPlaintextLocal: true });
     expect(await rpc('eth_chainId', [])).toBe('0x1');
+  });
+
+  it('attaches kind, httpStatus and rpcCode to RpcError for diagnostics (#31)', async () => {
+    const httpErr = await createRpcPost({ url: `${base}/http-502`, tls: 'required', allowPlaintextLocal: true })('eth_chainId', [], 1_000).catch((e: unknown) => e);
+    expect(httpErr).toBeInstanceOf(RpcError);
+    expect(httpErr).toMatchObject({ kind: 'http', httpStatus: 502 });
+
+    const rpcErr = await createRpc({ url: `${base}/rpc-err`, tls: 'required', allowPlaintextLocal: true })('eth_chainId', []).catch((e: unknown) => e);
+    expect(rpcErr).toBeInstanceOf(RpcError);
+    expect(rpcErr).toMatchObject({ kind: 'rpc', rpcCode: -32000 });
+
+    const timeoutErr = await createRpcPost({ url: `${base}/stall`, tls: 'required', allowPlaintextLocal: true })('eth_chainId', [], 150).catch((e: unknown) => e);
+    expect(timeoutErr).toBeInstanceOf(RpcError);
+    expect(timeoutErr).toMatchObject({ kind: 'timeout' });
+
+    const netErr = await createRpcPost({ url: `${base}/close-after-headers`, tls: 'required', allowPlaintextLocal: true })('eth_chainId', [], 1_000).catch((e: unknown) => e);
+    expect(netErr).toBeInstanceOf(RpcError);
+    expect(netErr).toMatchObject({ kind: 'network' });
   });
 });

@@ -21,10 +21,28 @@ export const PQ_GROUP = 'X25519MLKEM768';
 const RPC_TIMEOUT_MS = 5_000;
 const MAX_RESPONSE_BYTES = 1 << 20;
 
+export type RpcErrorKind = 'timeout' | 'http' | 'rpc' | 'network' | 'protocol';
+
+export interface RpcErrorMeta {
+  kind?: RpcErrorKind;
+  httpStatus?: number;
+  rpcCode?: number;
+  causeCode?: string;
+}
+
 export class RpcError extends Error {
-  constructor(message: string) {
+  readonly kind?: RpcErrorKind;
+  readonly httpStatus?: number;
+  readonly rpcCode?: number;
+  readonly causeCode?: string;
+
+  constructor(message: string, meta?: RpcErrorMeta) {
     super(message);
     this.name = 'RpcError';
+    if (meta?.kind !== undefined) this.kind = meta.kind;
+    if (meta?.httpStatus !== undefined) this.httpStatus = meta.httpStatus;
+    if (meta?.rpcCode !== undefined) this.rpcCode = meta.rpcCode;
+    if (meta?.causeCode !== undefined) this.causeCode = meta.causeCode;
   }
 }
 
@@ -109,42 +127,69 @@ export function createRpcPost(opts: RpcTransportOptions): RpcPost {
           ...(agent ? { agent } : {}),
         },
         (res) => {
+          const httpStatus = res.statusCode;
           const chunks: Buffer[] = [];
           let size = 0;
           res.on('data', (c: Buffer) => {
             size += c.length;
             if (size > MAX_RESPONSE_BYTES) {
-              fail(new RpcError('RPC response too large'));
+              fail(new RpcError('RPC response too large', { kind: 'protocol', ...(httpStatus !== undefined ? { httpStatus } : {}) }));
               return;
             }
             chunks.push(c);
           });
           res.on('end', () => {
             if (!res.complete) {
-              fail(new RpcError('RPC unreachable: the response ended before it was complete'));
+              fail(new RpcError('RPC unreachable: the response ended before it was complete', { kind: 'network', ...(httpStatus !== undefined ? { httpStatus } : {}) }));
               return;
             }
             let j: unknown;
             try {
               j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
             } catch {
-              fail(new RpcError('RPC returned non-JSON'));
+              if (httpStatus !== undefined && httpStatus >= 400) {
+                fail(new RpcError(`RPC HTTP ${httpStatus}`, { kind: 'http', httpStatus }));
+              } else {
+                fail(new RpcError('RPC returned non-JSON', { kind: 'protocol', ...(httpStatus !== undefined ? { httpStatus } : {}) }));
+              }
               return;
             }
-            if (typeof j !== 'object' || j === null) fail(new RpcError('RPC returned non-JSON'));
-            else done(j as RpcReply);
+            if (typeof j !== 'object' || j === null) {
+              if (httpStatus !== undefined && httpStatus >= 400) {
+                fail(new RpcError(`RPC HTTP ${httpStatus}`, { kind: 'http', httpStatus }));
+              } else {
+                fail(new RpcError('RPC returned non-JSON', { kind: 'protocol', ...(httpStatus !== undefined ? { httpStatus } : {}) }));
+              }
+              return;
+            }
+            const reply = j as RpcReply;
+            if (httpStatus !== undefined && httpStatus >= 400 && !reply.error) {
+              fail(new RpcError(`RPC HTTP ${httpStatus}`, { kind: 'http', httpStatus }));
+              return;
+            }
+            done(reply);
           });
           // A response that stops part-way (the connection closes after the headers) emits
           // `aborted`/`error`/`close` on the response, not on the request.
-          res.on('aborted', () => fail(new RpcError('RPC unreachable: the connection closed mid-response')));
-          res.on('error', (e) => fail(new RpcError(`RPC unreachable: ${e.message}`)));
-          res.on('close', () => fail(new RpcError('RPC unreachable: the connection closed mid-response')));
+          res.on('aborted', () => fail(new RpcError('RPC unreachable: the connection closed mid-response', { kind: 'network', ...(httpStatus !== undefined ? { httpStatus } : {}) })));
+          res.on('error', (e) => {
+            const causeCode = (e as NodeJS.ErrnoException).code;
+            fail(new RpcError(`RPC unreachable: ${e.message}`, { kind: 'network', ...(httpStatus !== undefined ? { httpStatus } : {}), ...(causeCode ? { causeCode } : {}) }));
+          });
+          res.on('close', () => fail(new RpcError('RPC unreachable: the connection closed mid-response', { kind: 'network', ...(httpStatus !== undefined ? { httpStatus } : {}) })));
         },
       );
       // The socket `timeout` above is an idle timer; this bounds the whole call.
-      deadline = setTimeout(() => fail(new RpcError('RPC timed out')), timeoutMs);
-      req.on('timeout', () => fail(new RpcError('RPC timed out')));
-      req.on('error', (e) => fail(e instanceof RpcError ? e : new RpcError(`RPC unreachable: ${e.message}`)));
+      deadline = setTimeout(() => fail(new RpcError('RPC timed out', { kind: 'timeout' })), timeoutMs);
+      req.on('timeout', () => fail(new RpcError('RPC timed out', { kind: 'timeout' })));
+      req.on('error', (e) => {
+        if (e instanceof RpcError) {
+          fail(e);
+          return;
+        }
+        const causeCode = (e as NodeJS.ErrnoException).code;
+        fail(new RpcError(`RPC unreachable: ${e.message}`, { kind: 'network', ...(causeCode ? { causeCode } : {}) }));
+      });
       req.end(body);
     });
 }
@@ -162,7 +207,12 @@ export function createRpc(opts: RpcTransportOptions): RpcRequest {
   const post = createRpcPost(opts);
   return async (method, params) => {
     const j = await post(method, params, RPC_CLIENT_TIMEOUT_MS);
-    if (j.error) throw new RpcError(`RPC error: ${String(j.error.message ?? 'unknown')}`);
+    if (j.error) {
+      throw new RpcError(`RPC error: ${String(j.error.message ?? 'unknown')}`, {
+        kind: 'rpc',
+        ...(typeof j.error.code === 'number' ? { rpcCode: j.error.code } : {}),
+      });
+    }
     return j.result;
   };
 }
